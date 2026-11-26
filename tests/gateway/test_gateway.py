@@ -6,25 +6,25 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import signal
 import stat
 import subprocess
 import sys
-import threading
 import time
-import urllib.error
 import urllib.request
 
 import pytest
 
 from conftest import BUILD, CRED_LITERAL, GRAMMAR, make_workbook
 
-from gateway import framework, gates
+from gateway import framework, gates, service
 from gateway.config import ConfigError, load
 from gateway.state import LeaseError, StateStore
-from gateway.tools import Caller
+from gateway.tools import Caller, ToolError
+from test_gateway_auth import _http
 
 ALICE = Caller("alice", frozenset({"jumphost:run"}))
 BOB = Caller("bob", frozenset({"jumphost:run"}))
@@ -35,6 +35,10 @@ def _lease(gw, caller=ALICE):
     out = gw.call(caller, "lease_acquire", {})
     assert out["ok"], out
     return {"lease_id": out["lease_id"], "token": out["token"]}
+
+
+def _wb_b64(path, rows):
+    return base64.b64encode(make_workbook(path, rows)).decode()
 
 
 def _wait_done(gw, caller, task_id, timeout=60):
@@ -50,11 +54,10 @@ def _wait_done(gw, caller, task_id, timeout=60):
 # ── 配置 ──────────────────────────────────────────────────────────────
 def test_config_refuses_non_loopback_without_tls_and_requires_conf_name(fake_env, tmp_path):
     text = fake_env["config"].read_text(encoding="utf-8")
-    (tmp_path / "a.toml").write_text(text + "\n[listen]\nhost = \"0.0.0.0\"\n", encoding="utf-8")
+    (tmp_path / "a.toml").write_text(text + '\n[listen]\nhost = "0.0.0.0"\n', encoding="utf-8")
     with pytest.raises(ConfigError, match="TLS"):
         load(tmp_path / "a.toml")
-    (tmp_path / "b.toml").write_text(text.replace('conf_name = "bed"', 'conf_name = ""'),
-                                     encoding="utf-8")
+    (tmp_path / "b.toml").write_text(text.replace('conf_name = "bed"', 'conf_name = ""'), encoding="utf-8")
     with pytest.raises(ConfigError, match="conf_name"):
         load(tmp_path / "b.toml")
 
@@ -159,11 +162,10 @@ def test_second_submit_while_running_is_busy_and_lock_frees_after(fake_env, tmp_
     gw = fake_env["gateway"]
     (fake_env["apv"] / "slow_run").write_text("3", encoding="utf-8")
     lease = _lease(gw)
-    data = make_workbook(tmp_path / "c.xlsx", [
-        ("202609240000000021", "APV_1", "cmd", "show version")])
-    first = gw.call(ALICE, "case_submit", {**lease, "xlsx_b64": base64.b64encode(data).decode()})
+    b64 = _wb_b64(tmp_path / "c.xlsx", [("202609240000000021", "APV_1", "cmd", "show version")])
+    first = gw.call(ALICE, "case_submit", {**lease, "xlsx_b64": b64})
     assert first["ok"], first
-    busy = gw.call(ALICE, "case_submit", {**lease, "xlsx_b64": base64.b64encode(data).decode()})
+    busy = gw.call(ALICE, "case_submit", {**lease, "xlsx_b64": b64})
     assert busy["ok"] is False and "busy" in busy["error"]
     probe = gw.call(ALICE, "probe_show", {**lease, "command": "show version"})
     assert probe["ok"] is False and "busy" in probe["error"]
@@ -173,11 +175,8 @@ def test_second_submit_while_running_is_busy_and_lock_frees_after(fake_env, tmp_
 
 def test_submit_needs_a_current_lease_and_rejects_gated_workbooks(fake_env, tmp_path):
     gw = fake_env["gateway"]
-    data = make_workbook(tmp_path / "c.xlsx", [
-        ("202609240000000031", "APV_1", "cmd_config", "clear config all")])
-    b64 = base64.b64encode(data).decode()
-    assert "lease_acquire" in gw.call(ALICE, "case_submit",
-                                      {"lease_id": "x", "token": 1, "xlsx_b64": b64})["error"]
+    b64 = _wb_b64(tmp_path / "c.xlsx", [("202609240000000031", "APV_1", "cmd_config", "clear config all")])
+    assert "lease_acquire" in gw.call(ALICE, "case_submit", {"lease_id": "x", "token": 1, "xlsx_b64": b64})["error"]
     lease = _lease(gw)
     refused = gw.call(ALICE, "case_submit", {**lease, "xlsx_b64": b64})
     assert refused["ok"] is False and refused["problems"]
@@ -186,18 +185,15 @@ def test_submit_needs_a_current_lease_and_rejects_gated_workbooks(fake_env, tmp_
     rules = gw.cfg.grammar_file
     assert rules.is_file()
     rules.unlink()
-    clean = make_workbook(tmp_path / "d.xlsx", [
-        ("202609240000000032", "APV_1", "cmd", "show version")])
-    no_rules = gw.call(ALICE, "case_submit", {**lease,
-                                              "xlsx_b64": base64.b64encode(clean).decode()})
+    clean_b64 = _wb_b64(tmp_path / "d.xlsx", [("202609240000000032", "APV_1", "cmd", "show version")])
+    no_rules = gw.call(ALICE, "case_submit", {**lease, "xlsx_b64": clean_b64})
     assert no_rules["ok"] is False and "rules file missing" in no_rules["error"]
     assert gw.call(BOB, "lease_acquire", {})["ok"] is False
 
 
 def test_stage_refuses_sha_mismatch(fake_env):
-    cfg = fake_env["gateway"].cfg
     with pytest.raises(framework.FrameworkError, match="sha"):
-        framework.stage_case(cfg, "sdns", "202609240000000041", b"bytes", "0" * 64)
+        framework.stage_case(fake_env["gateway"].cfg, "sdns", "202609240000000041", b"bytes", "0" * 64)
 
 
 def test_probe_show_validation(fake_env):
@@ -206,8 +202,7 @@ def test_probe_show_validation(fake_env):
     for bad in ("conf t", "show version; reboot", "show version\nreboot", "show\x1bversion", ""):
         out = gw.call(ALICE, "probe_show", {**lease, "command": bad})
         assert out["ok"] is False and "show/get" in out["error"], bad
-    out = gw.call(ALICE, "probe_show", {"lease_id": "nope", "token": 0,
-                                        "command": "show version"})
+    out = gw.call(ALICE, "probe_show", {"lease_id": "nope", "token": 0, "command": "show version"})
     assert out["ok"] is False and "lease" in out["error"]
 
 
@@ -216,31 +211,31 @@ def test_init_device_two_step_confirmation(fake_env, monkeypatch):
     lease = _lease(gw, ROOT)
     assert gw.call(ALICE, "init_device", {**lease, "step": "prepare"})["ok"] is False
     prepared = gw.call(ROOT, "init_device", {**lease, "step": "prepare", "device_index": 1})
-    assert prepared["ok"], prepared
-    commands = prepared["plan"]["devices"][0]["commands"]
-    assert commands == ["no page", "clear config all", "ip add eth1 192.0.2.71 24"]
-    assert gw.call(ROOT, "init_device", {**lease, "step": "confirm",
-                                         "confirmation": "wrong"})["ok"] is False
-    done = gw.call(ROOT, "init_device", {**lease, "step": "confirm",
-                                         "confirmation": prepared["confirmation"]})
+    assert prepared["ok"] and prepared["plan"]["devices"][0]["commands"] == [
+        "no page", "clear config all", "ip add eth1 192.0.2.71 24"]
+    assert gw.call(ROOT, "init_device", {**lease, "step": "confirm", "confirmation": "wrong"})["ok"] is False
+    done = gw.call(ROOT, "init_device", {**lease, "step": "confirm", "confirmation": prepared["confirmation"]})
     assert done["ok"] and done["initialized"] == 1, done
-    assert gw.call(ROOT, "init_device", {**lease, "step": "confirm",
-                                         "confirmation": prepared["confirmation"]})["ok"] is False
+    assert gw.call(ROOT, "init_device", {**lease, "step": "confirm", "confirmation": prepared["confirmation"]})["ok"] is False
 
     monkeypatch.setenv("FAKE_CU_HANG_ON", "clear config all")
     again = gw.call(ROOT, "init_device", {**lease, "step": "prepare", "device_index": 0})
-    failed = gw.call(ROOT, "init_device", {**lease, "step": "confirm",
-                                           "confirmation": again["confirmation"]})
+    failed = gw.call(ROOT, "init_device", {**lease, "step": "confirm", "confirmation": again["confirmation"]})
     assert failed["ok"] and failed["initialized"] == 0
     assert failed["details"][0]["failed_step"] == "clear config all"
 
 
-def test_env_prepare_reports_each_check(fake_env, monkeypatch):
+def _prepare(fake_env, monkeypatch, build=BUILD):
     gw = fake_env["gateway"]
     lease = _lease(gw)
     monkeypatch.setattr(framework, "device_reachable", lambda ip, **_: True)
-    monkeypatch.setattr(framework, "probe", lambda cfg, cmd, build, idx: {
-        "output": f"Software Version : {BUILD}\n"})
+    monkeypatch.setattr(framework, "probe", lambda cfg, cmd, b, idx: {
+        "output": f"Software Version : {build}\n"})
+    return gw, lease
+
+
+def test_env_prepare_reports_each_check(fake_env, monkeypatch):
+    gw, lease = _prepare(fake_env, monkeypatch)
     out = gw.call(ALICE, "env_prepare", lease)
     assert out["ok"] and out["ready"] is True, out
     assert out["device_build"] == BUILD
@@ -309,11 +304,9 @@ def test_results_come_from_this_run_not_other_beds_or_rounds(fake_env, tmp_path)
     # stay missing, never be replaced by the second dispatch's PASS.
     db = apv / 'fake_results.json'
     rows = json.loads(db.read_text())
-    db.write_text(json.dumps([r for r in rows if not (r['case_id'] == a and
-                            ('/report/' + first['run_dir'] + '/') in r['url'])]))
+    db.write_text(json.dumps([r for r in rows if not (r['case_id'] == a and ('/report/' + first['run_dir'] + '/') in r['url'])]))
     again = gw.call(ALICE, "case_results", {"task_id": first["task_id"]})
-    assert first["run_dir"] != second["run_dir"]
-    assert again["run_dir"] == first["run_dir"]
+    assert first["run_dir"] != second["run_dir"] and again["run_dir"] == first["run_dir"]
     assert {c["case_id"]: c["result"] for c in again["cases"]} == {a: None, b: "PASS"}
     logs = {c["case_id"]: c["log"] for c in again["cases"]}
     assert first["run_dir"] in logs[a] and second["run_dir"] not in logs[a]
@@ -321,40 +314,21 @@ def test_results_come_from_this_run_not_other_beds_or_rounds(fake_env, tmp_path)
 
 def test_agent_is_python38_syntax():
     import ast
-
-    source = (framework.AGENT).read_text(encoding="utf-8")
-    ast.parse(source, feature_version=(3, 8))
+    ast.parse(framework.AGENT.read_text(encoding="utf-8"), feature_version=(3, 8))
 
 
 # ── HTTP 层 ───────────────────────────────────────────────────────────
 def test_http_mcp_auth_and_scoped_tool_list(fake_env):
-    from gateway.service import build_server
-
     gw = fake_env["gateway"]
-    object.__setattr__(gw.cfg, "port", 0)
-    httpd = build_server(gw)
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
+    httpd, post = _http(gw)
     base = f"http://127.0.0.1:{httpd.server_address[1]}"
-
-    def post(body, token=None):
-        headers = {"Content-Type": "application/json"}
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        req = urllib.request.Request(base + "/mcp", data=json.dumps(body).encode(),
-                                     headers=headers)
-        try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                return resp.status, json.loads(resp.read() or b"null")
-        except urllib.error.HTTPError as exc:
-            return exc.code, None
-
     try:
         assert post({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})[0] == 401
         assert post({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, "revoked")[0] == 401
         status, listed = post({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, "run-token")
         names = {t["name"] for t in listed["result"]["tools"]}
         assert status == 200 and "init_device" not in names and "case_submit" in names
+        assert listed["result"]["_meta"]["rules_identity"] == gw.rules_identity()
         _, admin = post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, "admin-token")
         assert "init_device" in {t["name"] for t in admin["result"]["tools"]}
         _, called = post({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
@@ -428,53 +402,71 @@ def test_a_workbook_that_names_a_device_the_bed_lacks_is_refused(fake_env, tmp_p
     gw, apv = fake_env["gateway"], fake_env["apv"]
     lease = _lease(gw)
     for obj in ("APV_2", "Seg2_tmp"):
-        data = make_workbook(tmp_path / f"{obj}.xlsx", [
-            ("202610080000000001", "APV_0", "cmd", "show slb real"),
-            ("", obj, "cmd", "show slb real")])
-        out = gw.call(ALICE, "case_submit", {**lease, "xlsx_b64": base64.b64encode(data).decode()})
-        assert out["ok"] is False and any(obj in p and "2 device(s)" in p
-                                          for p in out["problems"]), out
+        b64 = _wb_b64(tmp_path / f"{obj}.xlsx", [
+            ("202610080000000001", "APV_0", "cmd", "show slb real"), ("", obj, "cmd", "show slb real")])
+        out = gw.call(ALICE, "case_submit", {**lease, "xlsx_b64": b64})
+        assert out["ok"] is False and any(obj in p and "2 device(s)" in p for p in out["problems"]), out
     conf = apv / "conf" / "bed.conf"
-    conf.write_text(conf.read_text(encoding="utf-8").replace("127.0.0.1, 127.0.0.2", "127.0.0.1"),
-                    encoding="utf-8")
-    data = make_workbook(tmp_path / "apv1.xlsx", [("202610080000000002", "APV_1", "cmd", "show x")])
-    out = gw.call(ALICE, "case_submit", {**lease, "xlsx_b64": base64.b64encode(data).decode()})
+    conf.write_text(conf.read_text(encoding="utf-8").replace("127.0.0.1, 127.0.0.2", "127.0.0.1"), encoding="utf-8")
+    out = gw.call(ALICE, "case_submit", {**lease, "xlsx_b64": _wb_b64(tmp_path / "apv1.xlsx", [("202610080000000002", "APV_1", "cmd", "show x")])})
     assert out["ok"] is False and "APV_1 needs device 1" in out["error"], out
 
 
 def test_env_prepare_says_how_many_devices_the_bed_has(fake_env, monkeypatch):
-    gw = fake_env["gateway"]
-    lease = _lease(gw)
-    monkeypatch.setattr(framework, "device_reachable", lambda ip, **_: True)
-    monkeypatch.setattr(framework, "probe", lambda cfg, cmd, build, idx: {
-        "output": f"Software Version : {BUILD}\n"})
+    gw, lease = _prepare(fake_env, monkeypatch)
     out = gw.call(ALICE, "env_prepare", lease)
-    assert out["device_count"] == 2
-    conf = next(c for c in out["checks"] if c["check"] == "framework_conf")
-    assert "APV_0, APV_1" in conf["detail"]
+    assert out["device_count"] == 2 and "APV_0, APV_1" in next(
+        c["detail"] for c in out["checks"] if c["check"] == "framework_conf")
 
 
 def test_env_prepare_reports_conf_device_ips_in_conf_order(fake_env, monkeypatch):
     """hub 结果解析按 conf 顺序把 runner 日志行归到 APV_<i>：device_ips 必须原序交出。"""
-    gw = fake_env["gateway"]
-    lease = _lease(gw)
-    monkeypatch.setattr(framework, "device_reachable", lambda ip, **_: True)
-    monkeypatch.setattr(framework, "probe", lambda cfg, cmd, build, idx: {
-        "output": f"Software Version : {BUILD}\n"})
+    gw, lease = _prepare(fake_env, monkeypatch)
     out = gw.call(ALICE, "env_prepare", lease)
-    assert out["ok"], out
-    assert out["conf"]["device_ips"] == ["127.0.0.1", "127.0.0.2"]
+    assert out["ok"] and out["conf"]["device_ips"] == ["127.0.0.1", "127.0.0.2"]
     assert len(out["conf"]["device_ips"]) == out["device_count"]
     assert "device_names" not in out["conf"], "conf 没带 marks 就没有 device_names"
-
-    # conf 的 [comm] marks 给了设备名：与 ssh_ips 同序附上
     conf_path = fake_env["apv"] / "conf" / "bed.conf"
     conf_path.write_text(conf_path.read_text(encoding="utf-8").replace(
-        "ssh_ips = 127.0.0.1, 127.0.0.2",
-        "ssh_ips = 127.0.0.1, 127.0.0.2\nmarks = exec%%APV0,APV1"), encoding="utf-8")
+        "ssh_ips = 127.0.0.1, 127.0.0.2", "ssh_ips = 127.0.0.1, 127.0.0.2\nmarks = exec%%APV0,APV1"), encoding="utf-8")
     out = gw.call(ALICE, "env_prepare", lease)
-    assert out["conf"]["device_ips"] == ["127.0.0.1", "127.0.0.2"]
-    assert out["conf"]["device_names"] == ["APV0", "APV1"]
+    assert out["conf"] == {"device_ips": ["127.0.0.1", "127.0.0.2"], "device_names": ["APV0", "APV1"]}
+
+
+def test_rules_identity_in_env_prepare_and_tools_list(fake_env, monkeypatch):
+    gw, lease = _prepare(fake_env, monkeypatch)
+    sha0 = hashlib.sha256(gw.cfg.grammar_file.read_bytes()).hexdigest()
+    assert gw.rules_identity() == {"sha256": sha0}
+    prep0 = gw.call(ALICE, "env_prepare", lease)
+    chk0 = next(c for c in prep0["checks"] if c["check"] == "destructive_rules")
+    assert prep0["rules_identity"] == {"sha256": sha0} and chk0["ok"] and sha0 in chk0["detail"]
+    assert service.handle_rpc(gw, ALICE, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["_meta"] == {
+        "rules_identity": {"sha256": sha0}}
+
+    gw.cfg.grammar_file.write_text(json.dumps({**GRAMMAR, "id": "rules-1", "schema": "domain-grammar@1", "version": "2.0"}), encoding="utf-8")
+    sha1 = hashlib.sha256(gw.cfg.grammar_file.read_bytes()).hexdigest()
+    expected = {"sha256": sha1, "id": "rules-1", "schema": "domain-grammar@1", "version": "2.0"}
+    assert gw.rules_identity() == expected
+    prep1 = gw.call(ALICE, "env_prepare", lease)
+    detail1 = next(c for c in prep1["checks"] if c["check"] == "destructive_rules")["detail"]
+    assert prep1["rules_identity"] == expected and all(v in detail1 for v in (sha1, "rules-1", "domain-grammar@1", "2.0"))
+    assert service.handle_rpc(gw, ALICE, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["_meta"]["rules_identity"] == expected
+
+
+def test_rules_identity_missing_or_invalid_grammar_preserves_tools_list(fake_env, monkeypatch):
+    gw, lease = _prepare(fake_env, monkeypatch)
+    gw.cfg.grammar_file.write_text("{}", encoding="utf-8")
+    prep = gw.call(ALICE, "env_prepare", lease)
+    assert prep["ready"] is False and prep["rules_identity"] == {"sha256": hashlib.sha256(b"{}").hexdigest()}
+    assert next(c for c in prep["checks"] if c["check"] == "destructive_rules")["ok"] is False
+    for bad in ("not-json", "[]", None):
+        gw.cfg.grammar_file.unlink() if bad is None else gw.cfg.grammar_file.write_text(bad, encoding="utf-8")
+        with pytest.raises(ToolError):
+            gw.rules_identity()
+        prep = gw.call(ALICE, "env_prepare", lease)
+        assert prep["ready"] is False and "rules_identity" not in prep
+        res = service.handle_rpc(gw, ALICE, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"})["result"]
+        assert "_meta" not in res and len(res["tools"]) > 0
 
 
 def test_env_prepare_omits_conf_when_it_cannot_be_read(fake_env):
@@ -483,22 +475,17 @@ def test_env_prepare_omits_conf_when_it_cannot_be_read(fake_env):
     lease = _lease(gw)
     (fake_env["apv"] / "conf" / "bed.conf").unlink()
     out = gw.call(ALICE, "env_prepare", lease)
-    assert out["ok"], out
-    assert "conf" not in out
-    assert out["device_count"] == 0
+    assert out["ok"] and "conf" not in out and out["device_count"] == 0 and out["ready"] is False
     conf = next(c for c in out["checks"] if c["check"] == "framework_conf")
     assert conf["ok"] is False and "unreadable" in conf["detail"]
-    assert out["ready"] is False
 
 
 def test_results_name_the_run_and_carry_the_sessions_of_every_case(fake_env, tmp_path):
     gw, apv = fake_env["gateway"], fake_env["apv"]
     a, b = "202610080000000011", "202610080000000012"
     (apv / "fake_verdicts.json").write_text(json.dumps({b: "FAIL"}), encoding="utf-8")
-    data = make_workbook(tmp_path / "s.xlsx", [(a, "APV_0", "cmd", "show slb real"),
-                                              (b, "APV_0", "cmd", "show slb real")])
-    lease = _lease(gw)
-    submitted = gw.call(ALICE, "case_submit", {**lease, "xlsx_b64": base64.b64encode(data).decode()})
+    b64 = _wb_b64(tmp_path / "s.xlsx", [(a, "APV_0", "cmd", "show slb real"), (b, "APV_0", "cmd", "show slb real")])
+    submitted = gw.call(ALICE, "case_submit", {**_lease(gw), "xlsx_b64": b64})
     assert submitted["ok"] and submitted["submit_autoid"] == a and submitted["module"] == "sdns"
     _wait_done(gw, ALICE, submitted["task_id"])
     out = gw.call(ALICE, "case_results", {"task_id": submitted["task_id"]})

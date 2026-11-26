@@ -1,10 +1,8 @@
-"""网关 HTTP 服务：MCP streamable HTTP 的请求/应答子集（POST /mcp，JSON-RPC 2.0），只用标准库。
+"""Gateway HTTP service: MCP streamable HTTP request/reply subset (POST /mcp, JSON-RPC 2.0), stdlib only.
 
-- 每个请求都要 `Authorization: Bearer <hub 的静态密钥>`，网关本地比对 SHA-256（gateway/auth.py），不回调
-  任何服务端；可带 X-Circle-Hub-Actor 说明替谁执行，只进审计和租约持有人；
-- 监听非回环地址时必须配 TLS（config 加载时已检查）；TLS 握手在每个连接自己的线程里做、带超时——
-  放在 accept() 里做，一个只连不说话的 TCP 连接就能卡住整个监听；
-- GET /healthz 不鉴权，只回 ok，不泄露任何床状态。
+- Bearer static-secret auth compared locally via SHA-256; optional X-Circle-Hub-Actor for audit/lease holder.
+- Non-loopback listeners require TLS; TLS handshake runs in each worker thread with timeout.
+- GET /healthz is unauthenticated and returns ok without leaking bed state.
 """
 
 from __future__ import annotations
@@ -15,7 +13,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from .auth import ACTOR_HEADER, ActorError, AuthError
-from .tools import TOOL_SPECS, Caller, Gateway
+from .tools import TOOL_SPECS, Caller, Gateway, ToolError
 
 PROTOCOL_VERSION = "2025-06-18"
 SERVER_INFO = {"name": "compile-excel-gateway", "version": "0.4.7"}
@@ -49,9 +47,14 @@ def handle_rpc(gateway: Gateway, caller: Caller, message: Any) -> dict[str, Any]
         return _rpc_result(msg_id, {})
     if method == "tools/list":
         visible = [s for s in TOOL_SPECS if s["scope"] in caller.scopes]
-        return _rpc_result(msg_id, {"tools": [
+        payload: dict[str, Any] = {"tools": [
             {"name": s["name"], "description": s["description"], "inputSchema": s["input_schema"],
-             "annotations": {"readOnlyHint": s["read_only"]}} for s in visible]})
+             "annotations": {"readOnlyHint": s["read_only"]}} for s in visible]}
+        try:
+            payload["_meta"] = {"rules_identity": gateway.rules_identity()}
+        except (ToolError, OSError):
+            pass
+        return _rpc_result(msg_id, payload)
     if method == "tools/call":
         if not isinstance(params, dict) or not isinstance(params.get("name"), str):
             return _rpc_error(msg_id, -32602, "tools/call needs a tool name")
@@ -75,7 +78,7 @@ def make_handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
         sys_version = ""
         timeout = IDLE_TIMEOUT_S   # 连上不发请求（或请求体发一半）的连接到点就断，不永远占一个线程
 
-        def log_message(self, fmt: str, *args: Any) -> None:  # 不把请求行（可能含路径参数）打到 stderr
+        def log_message(self, fmt: str, *args: Any) -> None:
             return
 
         def _send(self, status: int, body: dict[str, Any] | list | None,
@@ -133,10 +136,9 @@ def make_handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                 self._send(400, _rpc_error(None, -32700, "parse error"))
                 return
             if isinstance(message, list):
-                replies = [r for r in (handle_rpc(gateway, caller, m) for m in message) if r]
-                self._send(200, replies) if replies else self._send(202, None)
-                return
-            reply = handle_rpc(gateway, caller, message)
+                reply = [r for r in (handle_rpc(gateway, caller, m) for m in message) if r] or None
+            else:
+                reply = handle_rpc(gateway, caller, message)
             self._send(200, reply) if reply is not None else self._send(202, None)
 
     return Handler
@@ -146,12 +148,11 @@ class GatewayHTTPServer(ThreadingHTTPServer):
     handshake_timeout = HANDSHAKE_TIMEOUT_S
 
     def finish_request(self, request: Any, client_address: Any) -> None:
-        """每个连接的工作线程里：先在超时内完成 TLS 握手，失败就只丢这一个连接。"""
         if isinstance(request, ssl.SSLSocket):
             request.settimeout(self.handshake_timeout)
             try:
                 request.do_handshake()
-            except OSError:   # 超时、对端乱发、半路断开（ssl.SSLError 也是 OSError）
+            except OSError:
                 return
         super().finish_request(request, client_address)
 
@@ -163,7 +164,5 @@ def build_server(gateway: Gateway) -> ThreadingHTTPServer:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(str(cfg.tls_cert), str(cfg.tls_key))
-        # accept() 不握手：握手挪到 finish_request（工作线程）里
-        httpd.socket = context.wrap_socket(httpd.socket, server_side=True,
-                                           do_handshake_on_connect=False)
+        httpd.socket = context.wrap_socket(httpd.socket, server_side=True, do_handshake_on_connect=False)
     return httpd

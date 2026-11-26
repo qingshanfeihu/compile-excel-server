@@ -1,9 +1,4 @@
-"""网关的 MCP 工具：租约、环境自检、提交用例、状态与结果、只读探测、设备初始化（两步确认）。
-
-每个工具都要求令牌带 jumphost:run；init_device 另要 jumphost:admin。
-会碰设备的工具（env_prepare、case_submit、probe_show、init_device）都要带当前租约的 lease_id 与 token，
-并且在床锁空闲时才执行。说明文字给模型看，用英文。
-"""
+"""Gateway MCP tools: bed lease, env_prepare precheck, case_submit/build_install, status/results, probe_show, init_device."""
 
 from __future__ import annotations
 
@@ -13,13 +8,14 @@ import json
 import hashlib
 import fcntl
 import secrets as random_secrets
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import os
 import re
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from . import console, framework, gates
 from .audit_chain import AuditChain
@@ -37,6 +33,7 @@ _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 # 这类能接第二条命令、重定向写文件或在设备 shell 里展开的字符
 _PROBE_RE = re.compile(r"^(?:show|get)(?: +[A-Za-z0-9_.,:/@%+=*\"'-]+)* *$", re.IGNORECASE)
 _PROBE_MAX = 200
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9:._-]{1,128}$")
 
 
 class ToolError(RuntimeError):
@@ -66,6 +63,13 @@ LEASE_PROPS = {
     "lease_id": {"type": "string", "description": "lease_id returned by lease_acquire."},
     "token": {"type": "integer", "description": "Fencing token returned by lease_acquire."},
 }
+REQUEST_PROPS = {
+    "request_id": {"type": "string", "maxLength": 128, "pattern": "^[A-Za-z0-9:._-]+$",
+                   "description": "Unique dispatch attempt; never reuse. Pair with a signed dispatch_sequence and sequence_scope."},
+    "not_after": {"type": "string", "description": "Legacy record only; ignored for every decision."},
+    "dispatch_sequence": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+    "sequence_scope": {"type": "string", "minLength": 1, "maxLength": 128},
+}
 
 
 def _schema(props: dict[str, Any], required: list[str]) -> dict[str, Any]:
@@ -89,7 +93,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
     {"name": "env_prepare", "scope": "jumphost:run", "read_only": True,
      "description": "Check the bed before running cases: framework files present, framework conf "
                     "readable, devices reachable, the device's own build matches the gateway's "
-                    "bundle build, destructive-command rules and credential literals available. "
+                    "bundle build, destructive-command rules (with rules_identity) and credential literals available. "
                     "device_count is how many devices the framework conf lists (APV_0 .. "
                     "APV_<device_count-1>); a case can only use those. conf.device_ips gives "
                     "their management IPs in conf order (conf.device_names their names when the "
@@ -110,12 +114,8 @@ TOOL_SPECS: list[dict[str, Any]] = [
                     "carry stage and reached_device. Interrupted recovery may return state=not_started "
                     "without a task_id. Successful launch returns task_id, submit_autoid and module. "
                     "Poll case_status then case_results; never resubmit an uncertain dispatch.",
-     "input_schema": _schema({**LEASE_PROPS,
-                              "request_id": {"type": "string", "maxLength": 128, "pattern": "^[A-Za-z0-9:._-]+$", "description": "Unique dispatch attempt; never reuse. Pair with a signed dispatch_sequence and sequence_scope."},
-            "not_after": {"type": "string", "description": "Legacy record only; ignored for every decision."},
-            "dispatch_sequence": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
-            "sequence_scope": {"type": "string", "minLength": 1, "maxLength": 128},
-            "xlsx_b64": {"type": "string", "description": "Workbook bytes, base64."},
+     "input_schema": _schema({**LEASE_PROPS, **REQUEST_PROPS,
+                              "xlsx_b64": {"type": "string", "description": "Workbook bytes, base64."},
                               "module": {"type": "string", "description": "Staging module; defaults to the gateway's configured module."}},
                              ["lease_id", "token", "xlsx_b64"])},
     {"name": "build_install", "scope": "jumphost:run", "read_only": False,
@@ -129,11 +129,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
                     "to the last '.', '_' read as '.'). Request protocol, refusals and recovery are exactly "
                     "case_submit's. Successful launch returns task_id, case_ids, image and target_version; poll "
                     "case_status then case_results, which report each device's upgrade case like a workbook case.",
-     "input_schema": _schema({**LEASE_PROPS,
-                              "request_id": {"type": "string", "maxLength": 128, "pattern": "^[A-Za-z0-9:._-]+$", "description": "Unique dispatch attempt; never reuse. Pair with a signed dispatch_sequence and sequence_scope."},
-                              "not_after": {"type": "string", "description": "Legacy record only; ignored for every decision."},
-                              "dispatch_sequence": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
-                              "sequence_scope": {"type": "string", "minLength": 1, "maxLength": 128},
+     "input_schema": _schema({**LEASE_PROPS, **REQUEST_PROPS,
                               "install_b64": {"type": "string", "description": "Install request bytes (JSON), base64."}},
                              ["lease_id", "token", "install_b64"])},
     {"name":"case_request","scope":"jumphost:run","read_only":True,
@@ -206,7 +202,7 @@ class Gateway:
         self.auth = auth or StaticSecretAuth.from_config(cfg)
         self._progress = threading.local()
         self._grammar_lock = threading.Lock()
-        self._grammar: tuple[tuple[int, int], dict[str, Any]] | None = None
+        self._grammar: tuple[tuple[int, int, int, int], dict[str, Any], dict[str, Any]] | None = None
         self._literals: tuple[float, frozenset[str]] | None = None
         # The build env_prepare saw the devices report, by lease: the runner's --build (its result table) follows it.
         self._observed_builds: dict[str, str] = {}
@@ -214,12 +210,7 @@ class Gateway:
         self._audit = AuditChain(self.audit_path)
         self._audit_delivery_lock = threading.Lock()
         self.handlers: dict[str, Callable[[Caller, dict[str, Any]], dict[str, Any]]] = {
-            "lease_acquire": self.lease_acquire, "lease_heartbeat": self.lease_heartbeat,
-            "lease_release": self.lease_release, "lease_status": self.lease_status,
-            "env_prepare": self.env_prepare, "case_submit": self.case_submit, "build_install": self.build_install,
-            "case_request": self.case_request, "case_status": self.case_status, "case_results": self.case_results,
-            "probe_show": self.probe_show, "bed_topology": self.bed_topology,
-            "init_device": self.init_device,
+            spec["name"]: getattr(self, spec["name"]) for spec in TOOL_SPECS
         }
 
     # ── 公共 ──────────────────────────────────────────────
@@ -362,7 +353,7 @@ class Gateway:
 
     def case_request(self, caller, args):
         rid = args.get('request_id')
-        if not isinstance(rid,str) or not re.fullmatch(r'[A-Za-z0-9:._-]{1,128}',rid):
+        if not isinstance(rid, str) or not _REQUEST_ID_RE.fullmatch(rid):
             raise ToolError('invalid request_id; supply the id from the submit receipt')
         self.reconcile_request(rid,caller.subject)
         row,now,floor = self.state.request_snapshot(rid,caller.subject)
@@ -386,7 +377,7 @@ class Gateway:
             rid = args.get('request_id')
             if 'request_id' not in args:
                 raise ToolError('request_id is required with the dispatch sequence')
-            if not isinstance(rid,str) or not re.fullmatch(r'[A-Za-z0-9:._-]{1,128}',rid):
+            if not isinstance(rid, str) or not _REQUEST_ID_RE.fullmatch(rid):
                 raise ToolError('request_id must contain 1 to 128 ASCII letters, digits or :._-')
             sequence = args.get('dispatch_sequence')
             scope = args.get('sequence_scope')
@@ -448,9 +439,16 @@ class Gateway:
         configured build (a client that never ran env_prepare, or a gateway restarted in between)."""
         return self._observed_builds.get(lease["lease_id"], self.cfg.build)
 
-    def grammar(self) -> dict[str, Any]:
-        """自毁规则等文法：跳板机本地文件（hub.grammar_file），由运维随 hub 的规则资产更新，按 mtime 重读。
-        文件不在或不是 JSON 就拒绝上机，不猜。"""
+    @contextmanager
+    def _bed_run_lock(self) -> Iterator[None]:
+        self._set_stage("bed_busy")
+        with self.state.bed_lock() as locked:
+            if not locked:
+                raise ToolError("bed busy: a run is in progress")
+            yield
+
+    def _load_grammar(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Read and cache hub.grammar_file along with its compact content identity."""
         path = self.cfg.grammar_file
         with self._grammar_lock:
             try:
@@ -458,16 +456,32 @@ class Gateway:
             except OSError:
                 raise ToolError(f"rules file missing on the jumphost: {path} (publish the hub's "
                                 "rule asset there before submitting)") from None
-            key = (info.st_mtime_ns, info.st_size)
+            key = (info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size)
             if self._grammar is None or self._grammar[0] != key:
                 try:
-                    data = json.loads(path.read_text(encoding="utf-8"))
-                except ValueError as exc:
+                    raw = path.read_bytes()
+                except OSError:
+                    raise ToolError(f"rules file unreadable on the jumphost: {path}") from None
+                try:
+                    data = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError) as exc:
                     raise ToolError(f"rules file is not valid JSON: {path} ({exc})") from None
                 if not isinstance(data, dict):
                     raise ToolError(f"rules file must be a JSON object: {path}")
-                self._grammar = (key, data)
-            return self._grammar[1]
+                identity = {
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                    **{k: data[k] for k in ("id", "schema", "version")
+                       if isinstance(data.get(k), (str, int, float)) and not isinstance(data.get(k), bool) and data.get(k) != ""},
+                }
+                self._grammar = (key, data, identity)
+            return self._grammar[1], dict(self._grammar[2])
+
+    def grammar(self) -> dict[str, Any]:
+        return self._load_grammar()[0]
+
+    def rules_identity(self) -> dict[str, Any]:
+        """Return compact identity metadata (sha256 and declared id/schema/version) of hub.grammar_file."""
+        return self._load_grammar()[1]
 
     def credential_literals(self) -> frozenset[str]:
         """框架 lib/ 与 smoke_test/ 源码里的凭据字面量（与 InfoTest 镜像同一范围）。
@@ -568,10 +582,13 @@ class Gateway:
         for index, ip in enumerate(ips):
             add(f"device_{index}_reachable", framework.device_reachable(ip), f"tcp/22 on device {index}")
         grammar: dict[str, Any] = {}
+        rules_id: dict[str, Any] | None = None
         try:
             grammar = self.grammar()
+            rules_id = self.rules_identity()
             gates.load_patterns(grammar)
-            add("destructive_rules", True, "from the server bundle")
+            summary = ", ".join(f"{k}={rules_id[k]}" for k in ("sha256", "id", "schema", "version") if k in rules_id)
+            add("destructive_rules", True, f"from the server bundle ({summary})")
         except Exception as exc:  # noqa: BLE001
             add("destructive_rules", False, str(exc))
         try:
@@ -610,26 +627,21 @@ class Gateway:
         out = {"ready": all(c["ok"] for c in checks), "checks": checks,
                "build_checked": build_checked, "device_count": len(ips),
                **({"device_build": reported} if reported else {}),
-               "stage":self._progress.stage,"reached_device":self._progress.reached}
-        # conf 读不到就没有 conf 字段：空数组会冒充“读到了、零台设备”
+               "stage": self._progress.stage, "reached_device": self._progress.reached}
+        # Omit conf/rules_identity when unreadable so callers never confuse missing data with empty.
         if conf is not None:
             out["conf"] = conf
+        if rules_id is not None:
+            out["rules_identity"] = rules_id
         return out
 
     # ── 上机 ──────────────────────────────────────────────
-    def case_submit(self, caller: Caller, args: dict[str, Any]) -> dict[str, Any]:
-        try:
-            data = base64.b64decode(str(args.get("xlsx_b64") or ""), validate=True)
-        except (binascii.Error, ValueError):
-            raise ToolError("xlsx_b64 is not valid base64") from None
-        module = framework.safe(args.get("module") or self.cfg.default_module, "module")
-        lease = self._lease(caller, args)
-        self._set_stage("precheck")
-        frozen = gates.freeze(data)
-        device_count = len(framework.device_ips(framework.read_conf(self.cfg)))
-        gates.check(frozen, grammar=self.grammar(), credential_literals=self.credential_literals(),
-                    device_count=device_count)
-        submit = framework.safe(frozen.autoids[0], "autoid")
+    def _submit_locked(
+        self, caller: Caller, args: dict[str, Any], *, module: str, autoid: str,
+        case_ids: list[str], sha256: str,
+        stage_fn: Callable[[str], dict[str, Any]],
+        launch_fn: Callable[[str, str, int], None],
+    ) -> tuple[str, float, dict[str, Any]]:
         self._set_stage("bed_busy")
         fd = self.state.try_bed_lock()
         if fd is None:
@@ -639,21 +651,41 @@ class Gateway:
             lease = self._lease(caller, args)
             self._set_stage("staging")
             task_id = f"cex_{random_secrets.token_hex(16)}"
-            staged = framework.stage_case(self.cfg, module, submit, frozen.data, frozen.sha256, task_id)
+            staged = stage_fn(task_id)
             deliver_epoch = time.time()
             build = self._runner_build(lease)
             self.state.record_task(
                 task_id=task_id, lease_id=lease["lease_id"], token=lease["token"],
-                holder=caller.subject, module=module, autoid=submit, build=build,
-                case_ids=list(frozen.autoids), xlsx_sha256=frozen.sha256,
+                holder=caller.subject, module=module, autoid=autoid, build=build,
+                case_ids=case_ids, xlsx_sha256=sha256,
                 staging_dir=staged["staging_dir"], deliver_epoch=deliver_epoch,
                 created_at=time.time(), request_id=args.get("request_id"))
-            if args.get('request_id'):
+            if args.get("request_id"):
                 self.flush_request_audit()
             self._set_stage("launch")
-            framework.launch_run(self.cfg, task_id, module, submit, build, fd)
+            launch_fn(task_id, build, fd)
         finally:
             os.close(fd)
+        return task_id, deliver_epoch, staged
+
+    def case_submit(self, caller: Caller, args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            data = base64.b64decode(str(args.get("xlsx_b64") or ""), validate=True)
+        except (binascii.Error, ValueError):
+            raise ToolError("xlsx_b64 is not valid base64") from None
+        module = framework.safe(args.get("module") or self.cfg.default_module, "module")
+        self._lease(caller, args)
+        self._set_stage("precheck")
+        frozen = gates.freeze(data)
+        device_count = len(framework.device_ips(framework.read_conf(self.cfg)))
+        gates.check(frozen, grammar=self.grammar(), credential_literals=self.credential_literals(),
+                    device_count=device_count)
+        submit = framework.safe(frozen.autoids[0], "autoid")
+        task_id, deliver_epoch, _ = self._submit_locked(
+            caller, args, module=module, autoid=submit, case_ids=list(frozen.autoids),
+            sha256=frozen.sha256,
+            stage_fn=lambda tid: framework.stage_case(self.cfg, module, submit, frozen.data, frozen.sha256, tid),
+            launch_fn=lambda tid, bld, fd: framework.launch_run(self.cfg, tid, module, submit, bld, fd))
         self.audit("case_submitted", subject=caller.subject, task_id=task_id,
                    sha256=frozen.sha256, cases=len(frozen.autoids))
         return {"task_id": task_id, "sha256": frozen.sha256, "bytes": frozen.size,
@@ -682,33 +714,15 @@ class Gateway:
         if target != build.replace("_", "."):
             raise ToolError(f"image {image} installs {target} (as the upgrade case reads it), not build {build}")
         digest = hashlib.sha256(data).hexdigest()
-        lease = self._lease(caller, args)
+        self._lease(caller, args)
         self._set_stage("precheck")
         cases = framework.upgrade_case_files(self.cfg, len(framework.device_ips(framework.read_conf(self.cfg))))
         stage = framework.stage_request(self.cfg, image)
-        self._set_stage("bed_busy")
-        fd = self.state.try_bed_lock()
-        if fd is None:
-            raise ToolError("bed busy: another run or device operation is in progress")
-        try:
-            lease = self._lease(caller, args)
-            self._set_stage("staging")
-            task_id = f"cex_{random_secrets.token_hex(16)}"
-            staged = framework.stage_install(self.cfg, task_id, data, digest, cases)
-            deliver_epoch = time.time()
-            case_ids = [case for case, _ in cases]
-            runner_build = self._runner_build(lease)
-            self.state.record_task(
-                task_id=task_id, lease_id=lease["lease_id"], token=lease["token"],
-                holder=caller.subject, module=INSTALL_MODULE, autoid=case_ids[0], build=runner_build,
-                case_ids=case_ids, xlsx_sha256=digest, staging_dir=staged["staging_dir"],
-                deliver_epoch=deliver_epoch, created_at=time.time(), request_id=args.get("request_id"))
-            if args.get('request_id'):
-                self.flush_request_audit()
-            self._set_stage("launch")
-            framework.launch_install(self.cfg, task_id, cases, image, runner_build, fd, stage)
-        finally:
-            os.close(fd)
+        case_ids = [case for case, _ in cases]
+        task_id, deliver_epoch, staged = self._submit_locked(
+            caller, args, module=INSTALL_MODULE, autoid=case_ids[0], case_ids=case_ids, sha256=digest,
+            stage_fn=lambda tid: framework.stage_install(self.cfg, tid, data, digest, cases),
+            launch_fn=lambda tid, bld, fd: framework.launch_install(self.cfg, tid, cases, image, bld, fd, stage))
         self.audit("build_install_submitted", subject=caller.subject, task_id=task_id, sha256=digest,
                    image=image, cases=len(case_ids))
         return {"task_id": task_id, "sha256": digest, "bytes": len(data), "case_ids": case_ids,
@@ -777,14 +791,13 @@ class Gateway:
                     and len(cases) == len(set(task['case_ids']))
                     and all(str(c['result']).upper() in ('PASS', 'FAIL')
                             and c['log'] and not c['log_stale'] for c in cases))
-        return {**identity, "complete":bool(complete),
-                "ownership":"staging_directory" if base is not None else "none", "ownership_reason":ownership['reason'], "channel": channel, "rc": status.get("rc"),
-                "xlsx_sha256": task["xlsx_sha256"], "cases": cases, "run_dir": run_dir,
+        return {**identity, "complete": bool(complete),
+                "ownership": "staging_directory" if base is not None else "none", "ownership_reason": ownership['reason'],
+                "channel": channel, "rc": status.get("rc"), "cases": cases, "run_dir": run_dir,
                 "submit_autoid": task["autoid"], "module": task["module"],
-                "report_dir": (base.relative_to(self.cfg.apv_src).as_posix()
-                               if base is not None else None),
+                "report_dir": (base.relative_to(self.cfg.apv_src).as_posix() if base is not None else None),
                 "ignored_rows": queried.get("ignored_rows", 0),
-                **({'next_action':'Inspect this dispatch log, collector layout and owned result-store rows; ask the operator to restore retained evidence or report an ownership capability gap before a new request_id'}
+                **({'next_action': 'Inspect this dispatch log, collector layout and owned result-store rows; ask the operator to restore retained evidence or report an ownership capability gap before a new request_id'}
                    if channel != 'ready' else {}),
                 **({"query_error": queried["error"]} if "error" in queried else {})}
 
@@ -799,10 +812,7 @@ class Gateway:
                             "digits, spaces and _ . , : / @ % + = * \" ' -)")
         self._lease(caller, args)
         index = int(args.get("device_index") or 0)
-        self._set_stage('bed_busy')
-        with self.state.bed_lock() as locked:
-            if not locked:
-                raise ToolError("bed busy: a run is in progress")
+        with self._bed_run_lock():
             self._set_stage('probe')
             result = framework.probe(self.cfg, command.strip(), self.cfg.build, index)
         self._set_stage("probe")
@@ -828,10 +838,7 @@ class Gateway:
             result = framework.probe(self.cfg,'show ip address',self.cfg.build,index)
             self._progress.reached |= bool(result.get('reached_device'))
             return result.get('output') or ''
-        self._set_stage('bed_busy')
-        with self.state.bed_lock() as locked:
-            if not locked:
-                raise ToolError("bed busy: a run is in progress")
+        with self._bed_run_lock():
             self._set_stage('probe')
             try:
                 result = bed.collect(
@@ -892,8 +899,6 @@ class Gateway:
             return {"plan": plan, "confirmation": code, "expires_in_s": 300,
                     "next": "Show this plan to the user. Only after they approve, call "
                             "init_device with step=confirm and this confirmation code."}
-        if step != "confirm":
-            raise ToolError("step must be prepare or confirm")
         self._set_stage('admission')
         plan = self.state.consume_challenge(str(args.get("confirmation") or ""),
                                             caller.subject, lease["lease_id"])
@@ -901,21 +906,15 @@ class Gateway:
         parser = framework.read_conf(self.cfg)
         creds = framework.device_credentials(parser, self.cfg.build)
         results = []
-        self._set_stage('bed_busy')
-        with self.state.bed_lock() as locked:
-            if not locked:
-                raise ToolError("bed busy: a run is in progress")
+        with self._bed_run_lock():
             for device in plan["devices"]:
                 argv = [part.format(tty=device["tty"]) for part in self.cfg.console_command]
                 self._set_stage("initialization")
                 outcome = console.init_one(
                     device["device"], console_argv=argv, tty=device["tty"],
-                    hostname=creds.get("hostname") or "", user=creds["user"],
-                    passwd=creds["passwd"], commands=device["commands"],
-                    long_commands=self.cfg.init_long_commands,
-                    step_timeout=self.cfg.init_step_timeout_s,
-                    login_timeout=self.cfg.login_timeout_s)
-                self._set_stage("initialization")
+                    hostname=creds.get("hostname") or "", user=creds["user"], passwd=creds["passwd"],
+                    commands=device["commands"], long_commands=self.cfg.init_long_commands,
+                    step_timeout=self.cfg.init_step_timeout_s, login_timeout=self.cfg.login_timeout_s)
                 self._progress.reached |= outcome.reached_device
                 results.append(outcome.as_dict())
         ok = sum(r["status"] == "ok" for r in results)

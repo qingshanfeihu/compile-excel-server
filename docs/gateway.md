@@ -81,7 +81,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now cexg
 | 工具 | 需要的权限 | 说明 |
 |---|---|---|
 | `lease_acquire` / `lease_heartbeat` / `lease_release` / `lease_status` | `jumphost:run` | 单床租约，带防并发令牌；会碰设备的工具都要带着当前租约 |
-| `env_prepare` | `jumphost:run` | 检查框架文件、conf、设备可达、设备自述的构建、规则与凭据字面量可用。床上装的构建以设备自述为准（`build_install` 之后就变了），回在 `device_build`；配置的 `[hub] build` 只定框架用 conf 哪一段凭据登录设备，设备自述的构建落在另一段凭据里时不 ready。客户端带上用例编译时的构建号，与设备自述不符就不 ready（写不成构建名的在受理时拒绝）；不带时照常检查，结果里 `build_checked: false`。同一租约里随后的 `case_submit`、`build_install` 以这次看到的构建起 runner（`--build`，结果库的构建表跟着它），没跑过 `env_prepare` 的租约用配置的构建。`device_count` 是 conf `[comm] ssh_ips` 列出的设备台数（用例只能用 `APV_0` 到 `APV_<台数-1>`）。结果另带 `conf.device_ips`：这些设备的管理地址，按 conf `[comm] ssh_ips` 的原顺序（hub 结果解析按它把 runner 日志行归到 `APV_<序号>`）；conf `[comm] marks` 给了设备名时另有同序的 `conf.device_names`。conf 读不到时没有 `conf` 字段（不拿空数组冒充），`framework_conf` 检查 `ok=false` |
+| `env_prepare` | `jumphost:run` | 检查框架文件、conf、设备可达、设备自述的构建、规则（`rules_identity`，同 `tools/list` 的 `_meta.rules_identity`，`destructive_rules` 明细附摘要与声明字段）与凭据字面量可用。床上装的构建以设备自述为准（`build_install` 之后就变了），回在 `device_build`；配置的 `[hub] build` 只定框架用 conf 哪一段凭据登录设备，设备自述的构建落在另一段凭据里时不 ready。客户端带上用例编译时的构建号，与设备自述不符就不 ready（写不成构建名的在受理时拒绝）；不带时照常检查，结果里 `build_checked: false`。同一租约里随后的 `case_submit`、`build_install` 以这次看到的构建起 runner（`--build`，结果库的构建表跟着它），没跑过 `env_prepare` 的租约用配置的构建。`device_count` 是 conf `[comm] ssh_ips` 列出的设备台数（用例只能用 `APV_0` 到 `APV_<台数-1>`）。结果另带 `conf.device_ips`（按 conf 原顺序，用于把 runner 日志归到 `APV_<序号>`）与可选的 `conf.device_names`（来自 `[comm] marks`）；conf 读不到时省略 `conf` 字段，rules 读不到或非 JSON 时省略 `rules_identity` 并记 `destructive_rules` `ok=false` |
 | `case_submit` | `jumphost:run` | 冻结工作簿 → 上机前检查（压缩包与体积、Excel 契约、自毁命令、框架凭据字面量、床上没有的设备：E 列 `APV_k` / `Segk_tmp` 的 k 不小于设备台数就拒收；框架连不上第 k 台时整卷一个案都不跑）→ 只读落位、哈希对账 → 开始运行。回执带 `task_id`、`request_id`（传入时）、`submit_autoid`（最后一级落位目录名，即卷里第一个案）和 `module`；序号协议传 `request_id`、`dispatch_sequence`、`sequence_scope`，在租约检查前记账并去重 |
 | `build_install` | `jumphost:run` | 装构建，照 InfoTest：用框架自己的升级用例 `smoke_test/system/upgrade/99999999{0,1,2}.py`（conf 里第 i 台设备一个，`[upgrade] cases` 可改），带 `test_build=<镜像名>` 跑。设备已是目标版本就跳过；否则用例在床内文件服务器上缺镜像时先下载，再 `system update`、等重启、升级后 `show version` 核对。请求 `install_b64` 是 `{schema: "bed-install@1", build, image}` 的 JSON：镜像名只许字母、数字和 `. _ -`，以 `.click` 或 `.array` 结尾，并且按升级用例的读法（第一个 `-` 之后到最后一个 `.` 之前，`_` 读作 `.`）正好是 `build`，否则在上机前拒收。用例文件逐字节复制到 `<staging_parent>/<task_id>/ist_install/` 再跑，报告目录因此带 task_id，归属与工作簿一样唯一。请求协议、拒绝阶段、去重和恢复与 `case_submit` 相同；回执另带 `build`、`image`、`target_version` 和每个用例文件的摘要。之后同样用 `case_status`、`case_results` 读，每台设备的升级用例是一个案。配了 `[upgrade] image_source`（构建库里镜像所在目录的 http 地址）时，runner 先把镜像放到 `[upgrade] stage_host`（conf `[env]` 里的主机，缺省 server231）的 `stage_dir`（缺省 /var/www/html）：已在且非空就不动，否则在跳板机上从构建库下载、经框架的主机登录写临时名再换名；回执的 `image_staging` 写明从哪里放到哪里 |
 | `case_request` | `jumphost:run` | 按 `request_id` 只读查询，无需租约、不碰设备，`readOnlyHint: true`。只有本调用主体能看到自己的记录；不存在和别人的记录回答同形 |
@@ -106,130 +106,34 @@ sudo systemctl daemon-reload && sudo systemctl enable --now cexg
 - **连接**：证书握手在连接线程里做（10 秒超时），空闲连接 60 秒后断开。
 - **拓扑缓存**：床拓扑缓存在 `<状态目录>/bed_topology.json`；登录床内主机时见过的主机密钥钉在 `<状态目录>/bed_host_key_pins.json`，之后对不上的主机不再递口令，只在结果里报出来。
 - **设备命令**：设备初始化的命令全部来自 `gateway.toml` 的 `init_device.commands`，代码里不写设备命令。
-- **规则文件**：`hub.grammar_file`（默认 `<状态目录>/domain_grammar.json`）是跳板机本地文件，按修改时间重读；文件不在或不是 JSON 时拒绝上机。
+- **规则文件与身份**：`hub.grammar_file`（默认 `<状态目录>/domain_grammar.json`）是跳板机本地文件，按 inode/mtime/size 重读；文件不在或不是 JSON 时拒绝上机。`tools/list` 在文件可读且为合法 JSON 对象时通过 `_meta.rules_identity` 返回 `{"sha256", ...}`（含文件中声明的 `id`/`schema`/`version`），不可读或无效时省略 `_meta` 而不破坏 `tools/list` 结构；`env_prepare` 同样返回 `rules_identity` 并在 `destructive_rules` 明细中列出供 Hub 预检比对。
 - **鉴权报错**：`cexg check` 的 `hub_secret` 不通过，或请求回 503 “gateway auth is misconfigured”，说明密钥摘要文件缺失、权限不是 600 或内容不是 64 位十六进制；401 则是 hub 用的密钥与摘要对不上。
+- **凭据字面量刷新失败**：保留上次成功集合和旧时间戳并在下次读取重试；若尚无成功扫描，设备文本整份扣留，回 `ok: false`、`stage: redaction`。
 
 ## 判据代码
 
 网关的上机前检查用的判据代码在 `gateway/vendor/`，由 `tools/sync_gateway_vendor.py` 从 compile-excel-skills 的 `cex_core` 和 InfoTest 的凭据字面量提取器同步过来，不要在 vendor 里手改。同步与发版的细节见 [开发与发版](development.md#同步判据代码)。
 
-请求查询的 `subject` 是网关解析后的完整调用主体（含 actor），无论找到与否都会回传。
-缺记录仅在查询 subject 与原投递 subject 完全一致时才可能证明未执行；主体变更不能作为未执行证据。
+### 请求日志身份与未执行证明
 
-### 请求日志身份和未执行证明
-
-`case_request`（找到或未找到）与 `case_submit` 回答均增加：
-
-- `journal_id`：第一次创建请求日志时生成并持久化的随机身份；重启保持，重建、迁移到新日志或日志内容可能回退时改变。
-- `journal_since`：日志开始可靠记账的 UTC Unix 秒边界，和建表在同一事务持久化。
-- `subject`：网关解析后的完整调用主体，含 actor。
-
-`gc_before` 为垃圾清理边界与 journal_since 的较大值。Hub 必须在投递前同租约下查询并冻结日志身份及主体，
-确认发送投递的会话版本支持请求协议。未找到仅在查询 journal_id 与投递前冻结值相同、subject 与投递主体相同，
-且 gateway_time > 原 not_after > gc_before >= journal_since 时能证明未执行。只核对查询会话的版本不够。
-旧库升级时从升级时刻建立新边界，不能据此证明边界以前的调用；库重置或身份改变均须保留未决，人工核对原投递事实。
-
-请求事实（含启动前任务快照）、待投审计事件、日志身份和持久时钟下限放在独立 SQLite 日志中：
-`<state.dir 的同级目录>/<state.dir 末段名>.request-journal/requests.db`，例如配置为 `state` 时使用
-同级 `state.request-journal/requests.db`。`state.db` 仍保存租约和任务列表，但不再作为请求日志的副本。
-恢复旧 `state.db` 不会抹掉已登记的投递，也不会改变请求日志身份；启动前的快照支持主库任务行丢失后的查询和去重。
-旧库首次升级会迁移原有请求并换日志身份和起点，须在服务停止、床空闲时执行。
-主库记录独立日志的存储身份，独立日志丢失或与该身份不符时拒绝启动，管理员须恢复可信的当前日志。
-备份和灾备必须单独保护请求日志；不得只恢复旧主库后删除请求日志来“修复”启动失败。
-
-本机无法检测独立日志及其身份一起回退（例如从旧备份恢复两个目录或切换到旧副本）。
-发生这种恢复时，管理员必须先停止网关、核对床和未决 runner，再在离线且床空闲时运行
-`cexg journal-reset --config gateway.toml --reason "Restore reconciled backup"`，然后再启动服务。
-命令改变公开 `journal_id`，将 `journal_since` 抬到持久时钟下限与当前时间的较大值，保留请求行、清理边界和永久墓碑；
-不会把旧请求变成新的投递。命令不负责停服，运行中的服务不得并行执行此维护动作。
-旧身份下的未决投递必须人工核实，不得因查空结项；Hub 冻结身份不匹配时须继续保持未决。
-日志完整性或备份新旧无法核实时也不能采信查空。正常重启不需要换身份。
-
-清理请求详情时，在同一独立日志事务内先留永久 `request_tombstones(request_id, not_after)` 再删详情。
-墓碑命中即拒绝重交，回答 admission / request_record:collected / reached_device:false，
-与新提交的截止时间、主体或内容无关；墓碑不随常规 GC 删除，也不随 journal-reset 清空。
-查询仍给 found:false，原截止时间不大于 gc_before，因此不能证明该旧投递未执行。
-永久墓碑只保存 id 和原截止时间，需计入长期日志容量；不能通过删除墓碑释放容量后继续沿用同一日志身份。
-此保证覆盖升级时仍保留及升级后登记的请求；升级前已被旧版本删除的 id 无法凭空恢复，调用方仍须永久禁止旧 id 复用。
-新尝试使用新 id，相同工作簿字节本身不阻止新尝试。
-
-请求处于 received/starting 且尚无 runner 开始标记时，reached_device 为 null（尚未确定），不可当 false。
-即使请求处理锁忙，存在开始标记仍确认为 started/true 并给 task_id。
-
-过期与 base64 拒绝在首次请求登记事务中直接持久化为 rejected/admission；处理阶段每次变化也持久化。
-中断且证实未启动时，查询和重复投递均回 not_started/interrupted；重复投递为非拒绝状态回答，
-含 interrupted_stage 记录最后处理阶段，不再捏造 launch 拒绝。
-
-旧共享目录任务不回退到时间窗口猜归属。找不到唯一归属报告时回 `ownership: none`，
-`ownership_reason` 区分 legacy_layout、no_report、ambiguous_reports（及越界路径）。
-尚未跑完或 runner 丢失时未核验归属，分别为 not_determined_not_completed、not_determined_runner_lost；
-前者按 next_action 查询 case_status 后再读结果，后者由管理员恢复本任务 runner 和派发证据再核验。须检查派发日志、
-收集器目录和保留证据，由运维恢复或明确报能力缺口，重复读取本身不能修复。升级仅在床空闲时进行。
-
-凭据字面量刷新失败时保留上次成功集合和旧时间戳，下一次读取继续尝试刷新；不把失败缓存成空集合。
-若尚无成功扫描，设备文本整份扣留，回答 ok:false、stage:redaction 与修复框架源码后重读的动作。
-
+- `case_request`（无论 `found` 与否）与 `case_submit` 均回传 `journal_id`、`journal_since` 与完整解析 `subject`（含 actor）。`gc_before = max(清理边界, journal_since)`。未找到仅在查询 `journal_id` 与投递前冻结值一致、`subject` 相同、且 `gateway_time > 原 not_after > gc_before >= journal_since` 时可证明未执行；旧库升级、日志重置或身份改变均须人工核对，不得因查空结项。
+- 请求状态、待投审计事件、日志身份与持久时钟下限独立存在 `<state.dir 的同级目录>/<state.dir 末段名>.request-journal/requests.db`，`state.db` 保留租约与任务并记录存储身份（缺失或不符拒绝启动，不得删日志修复）。清理详情时在同一事务先写永久 `request_tombstones(request_id, not_after)`，墓碑与未回收序号均拒绝重交且墓碑不随 GC 或 `journal-reset` 清空。若双目录同时回退旧备份，须停服并在床空闲时执行 `cexg journal-reset --config gateway.toml --reason "..."`。
+- `received`/`starting` 且尚无 runner 开始标记时 `reached_device` 为 `null`；存在开始标记则即使处理锁忙也确认为 `started/true`。中断且证实未启动的回 `not_started/interrupted`（含 `interrupted_stage`）。找不到唯一归属报告回 `ownership: none`，`ownership_reason` 区分 `legacy_layout`、`no_report`、`ambiguous_reports` 及越界、`not_determined_not_completed`、`not_determined_runner_lost`；升级仅在床空闲时进行。
 
 ## 0.4.1：运行钥匙重叠与 Hub 结果字段
 
-`[hub].previous_secret_sha256_file` 可配置上一把运行钥匙的摘要文件路径。
-与 `secret_sha256_file` 一样只放一行 SHA-256、权限 0600；不存在表示已撤下。
-先配置该路径并部署版本（第一次配置需重新加载网关）；后续轮换不重启：
+`[hub].previous_secret_sha256_file` 可配置上一把运行钥匙的摘要文件路径（只放一行 SHA-256、权限 0600；不存在表示已撤下，无需重启）。轮换步骤：先写旧摘要到 previous，再原子替换 current 为新值（两把钥匙均为 `jumphost:run`），经 `circle-hub secret set --name GATEWAY_RUN_KEY --reason '轮换网关运行密钥'` 更新 Hub 后，验证新钥匙并等旧请求结束后显式删除 previous；损坏或权限错误的 previous 会导致 503。每次鉴权对 current、previous、admin 都做固定长度 `hmac.compare_digest`，日志不打印密钥或摘要。
 
-1. 将当前旧摘要原子写入 previous 路径，保持服务账号可读、权限 0600。
-2. 原子替换 current 摘要为新值；两把钥匙都只给 `jumphost:run`，主体不变。
-3. Hub 的执行器引用 `${secret:GATEWAY_RUN_KEY}`；集成者经标准输入执行
-   `circle-hub secret set --name GATEWAY_RUN_KEY --reason '轮换网关运行密钥'`。
-4. 验证新钥匙、等待旧会话/请求不再使用旧值，再删除 previous 文件。
-   删除下一次鉴权即生效；旧钥匙 401，新钥匙 200。不存在的可选槽不阻断当前钥匙；
-   已存在但格式/权限坏的摘要会导致 503，不能当成撤销成功。
-
-每次鉴权对 current、previous、admin 的固定长度摘要都做 `hmac.compare_digest`，
-不因 current 已匹配而跳过其他槽；日志不打印钥匙或摘要。previous 不借用 admin 槽。
-运维必须显式删除 previous，不能把重叠当成自动过期；清理动作和时间由集成者负责。
-
-`case_results` 的已归属任务回答新增：
+`case_results` 的已归属任务回答新增（其余指针 `/sha256`、`/case_ids`、`/request_id`、`/task_id`、`/cases` 等不变；执行器认证版本须更新为 **0.4.1** 并补真实收集器证据）：
 
 | 字段 | 类型 | 含义 / Hub 执行器定义 |
 |---|---|---|
-| `complete` | JSON boolean | 指向 `result.complete: "/complete"`；只有 runner 已完成、唯一归属报告存在、预期案全部有 PASS/FAIL 结果及非空且未过期日志、查询未报错时为 true。FAIL 本身不使结果不完整。运行中、lost、缺行/报告/日志、查询错误及未知判词为 false。`ok` 只是工具调用成功，不能代替它 |
-| `submitted_at` | 带 UTC 时区 ISO 8601 字符串 | 指向 `result.submitted_at: "/submitted_at"`；从 task 原始 `deliver_epoch` 转换，保留微秒，不取结果查询时刻；不配置 `submitted_at_scale_ms` |
+| `complete` | JSON boolean | 指向 `result.complete: "/complete"`；仅当 runner 已完成、唯一归属报告存在、预期案全部有 PASS/FAIL 结果及非空且未过期日志、查询未报错时为 true（FAIL 不使结果不完整；`ok` 不能代替它） |
+| `submitted_at` | 带 UTC 时区 ISO 8601 字符串 | 指向 `result.submitted_at: "/submitted_at"`；从 task 原始 `deliver_epoch` 转换，保留微秒（不配 `submitted_at_scale_ms`） |
 | `xlsx_sha256` | SHA-256 字符串 | 所有已归属任务通道（含 lost/运行中）均带原投递摘要；指向 `result.sha256: "/xlsx_sha256"` |
 
-其余身份不改：提交回执摘要 `/sha256`、条目 `/case_ids`；结果 `/request_id`、`/task_id`、
-`/cases`，逐案 `/case_id`、`/result`、`/log`、`/log_stale`、`/sessions`；
-结果归属 `/ownership` 的唯一肯定值为 `staging_directory`，`/ownership_reason` 无冲突。
-Hub 已有这些指针声明及消费逻辑，网关不需要修改 Hub 源码。部署侧需把这两个新增指针登记到
-完整执行器定义，协议/前提认证版本改为 **0.4.1** 并补真实证据，不能沿用 0.4.0 认证。
+### 0.4.2 与租约时间记录
 
-`complete` 不是设备判决：Hub 仍独立核请求号、任务号、摘要、认证版本、每案收尾标记、
-同租约的设备身份和连续性。日志是否收尾由执行器声明的标记校验；网关不把工具成功冒充设备通过。
-真实收集器完整路径和保留规则仍须在安装前只读核对，假框架测试不替代实机证据。
-
-### 0.4.2：提交回执与结果使用同一微秒精度
-
-`case_submit.deliver_epoch`（含恢复/去重回执）从原 task 的 REAL 值取数，
-舍入到六位小数，仍是 Unix 秒的 JSON number，不再截断成秒级整数。
-`case_results.submitted_at` 从同一个舍入值转为 UTC ISO 8601，固定六位小数。
-原 task.deliver_epoch 不改，查询不重新取时间；这是展示精度的统一，不是更改投递时刻。
-
-手工核对新回执与结果时：把回执的十进制秒转换为整数微秒，与 UTC ISO 时间的整数微秒比较，
-不要把 Unix 秒数字与 ISO 字符串直接比较，也不要要求二进制浮点跨语言的逐位相等。
-Hub 将结果 `/submitted_at` 和旧 clock_skew_ms 仅作记录，不再比较跨机器时间窗；
-不把回执的 Unix 秒套到 `/submitted_at`，不配置 submitted_at_scale_ms。
-
-升级前已经保存的 0.4.0/0.4.1 回执不会改写，可能仍只有秒级 `deliver_epoch`。
-对这些历史回执，只能核对 `旧回执秒 <= 结果时间 < 旧回执秒 + 1`，不能声称从旧回执恢复了微秒；
-旧回执时间精度只影响记录展示，不作为受理、结果或有效性判据；结果身份不足时保留未知，由集成者按原请求/任务核对，不能重新派发。
-
-仓库外的 `preflight.sh` 会在 0700 临时目录捕获 stderr（文件 0600），
-只输出首条可识别诊断对应的固定类别及原退出码；未知原文只记 unclassified_stderr，
-不转发任何原始文本、主机、账号、配置或口令，分类后立即删除临时文本，异常退出也清理。
-主机钥变更与认证拒绝不自动重试，不降低 StrictHostKeyChecking。
-sshpass 标准退出码 5 是密码拒绝，6 是未知主机钥，7 是主机钥变更；255 只作连接/认证未成功的线索，
-不能单靠它断言根因。退出码依据见上游源码的 program_return_codes：
-https://github.com/kevinburke/sshpass/blob/master/main.c 。诊断类别是排障提示，不是远端状态认证。
-
-### 租约与时间记录
-
-租约 TTL 从收到/续约起只按网关本机单调时钟计算。持久单调截止绑定操作系统启动身份；同一次启动内可跨服务重启恢复，系统重启或旧墙钟租约一律失效并重新取围栏。回执 expires_at 和结果 submitted_at 等时刻仅为记录；跨机器墙钟不作有效性证据，expires_in_s 是本机单调时钟算出的相对剩余时长。
+- `case_submit.deliver_epoch`（含恢复/去重）取原 task REAL 值舍入到六位小数，`case_results.submitted_at` 从同一舍入值转为固定六位小数 UTC ISO 8601（手工核对按整数微秒比较；历史秒级回执仅核对 `旧回执秒 <= 结果时间 < 旧回执秒 + 1`）。Hub 对 `/submitted_at` 与 `clock_skew_ms` 仅作记录，不跨机器比较时间窗。
+- 租约 TTL 从收到/续约起只按网关本机单调时钟计算，持久单调截止绑定系统启动身份（重启或旧墙钟租约一律失效并重取）；`expires_at` / `submitted_at` 仅为记录，不作跨机器有效性证据，`expires_in_s` 为本机单调时钟剩余时长。
+- 仓库外 `preflight.sh` 的 stderr 诊断类别（如 `sshpass` 5/6/7/255）仅作排障提示，不转发原始凭据或主机文本，也不作为远端状态认证。
