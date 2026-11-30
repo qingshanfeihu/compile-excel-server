@@ -135,13 +135,30 @@ def mysql_password(cfg: GatewayConfig) -> str:
         return ""
 
 
+# A line ends at LF, CRLF or a lone CR: the endings a terminal capture can carry.
+_LINE_END = re.compile(r"\r\n|\r|\n")
+
+
+def read_verbatim(path: Path) -> str:
+    """The text of a device or framework file exactly as it was written.
+
+    Text mode folds CRLF and a lone CR into LF before the reader sees them, and the verifier matches its
+    patterns against the device's own text. Decode the bytes instead and leave every line ending alone.
+    """
+    return path.read_bytes().decode("utf-8", errors="replace")
+
+
 def tail_lines(text: str, max_chars: int) -> str:
-    """尾部至多 max_chars 个字符，从整行起：截出来的半截首行丢掉，免得把口令切成认不出的半截。"""
+    """The last max_chars characters, starting on a whole line.
+
+    The cut first line is dropped so a password is never sliced into a fragment no pattern recognises. Every
+    kind of line end counts for that (LF, CRLF, a lone CR); the lines that stay keep the endings they had.
+    """
     if len(text) <= max_chars:
         return text
     cut = text[-max_chars:]
-    newline = cut.find("\n")
-    return cut[newline + 1:] if newline >= 0 else cut
+    end = _LINE_END.search(cut)
+    return cut[end.end():] if end else cut
 
 
 def redact(value: Any, secrets: tuple[str, ...]) -> Any:
@@ -473,7 +490,7 @@ def delivery_logs(base: Path, max_chars: int = 20000):
         log = case_dir / (case_dir.name + '.txt')
         if case_dir.is_dir() and log.is_file():
             out[case_dir.name] = {'stale':False,'log':scrub_text(tail_lines(
-                log.read_text(encoding='utf-8',errors='replace'),max_chars))}
+                read_verbatim(log),max_chars))}
     return out
 
 
@@ -507,7 +524,10 @@ SESSION_MAX_CHARS = 12000
 
 def case_sessions(base: Path, case_id: str, max_files: int = SESSION_MAX_FILES,
                   max_chars: int = SESSION_MAX_CHARS) -> dict[str, str]:
-    """本次运行里这个案的会话转储，名字 → 尾部至多 max_chars 字符（整行起，脱敏）。"""
+    """The session dumps of this case in this run: name -> its last max_chars characters.
+
+    The tail starts on a whole line, is redacted, and keeps the line endings the device sent.
+    """
     case_dir = base / safe(case_id, "case_id")
     out: dict[str, str] = {}
     if not case_dir.is_dir():
@@ -516,7 +536,7 @@ def case_sessions(base: Path, case_id: str, max_files: int = SESSION_MAX_FILES,
                    if p.is_file() and p.suffix == ".txt" and p.name != f"{case_id}.txt"
                    and _SAFE.match(p.name))
     for name in names[:max_files]:
-        text = (case_dir / name).read_text(encoding="utf-8", errors="replace")
+        text = read_verbatim(case_dir / name)
         out[name] = scrub_text(tail_lines(text, max_chars))
     return out
 
@@ -541,8 +561,7 @@ def batch_logs(cfg: GatewayConfig, module: str, autoid: str, min_epoch: float,
             continue
         mtime = log.stat().st_mtime
         stale = min_epoch > 0 and 0 < mtime < min_epoch
-        text = "" if stale else tail_lines(log.read_text(encoding="utf-8", errors="replace"),
-                                           max_chars)
+        text = "" if stale else tail_lines(read_verbatim(log), max_chars)
         out[case_dir.name] = {"mtime": int(mtime), "stale": stale, "log": scrub_text(text)}
     return out
 
