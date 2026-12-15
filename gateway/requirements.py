@@ -78,10 +78,13 @@ def _sample(service, result, cfg):
     if hashlib.sha256(known.read_bytes()).hexdigest() != current["known_hosts_sha256"]:
         return result
     addr = service["ip"] if ":" not in service["ip"] else "[" + service["ip"] + "]"
+    protocol = service["proto"]
+    if protocol not in ("scp", "sftp"):
+        return result
     download = subprocess.run(
         ["/usr/bin/curl", "-q", "--silent", "--noproxy", "*", "--max-time", "15",
-         "--max-filesize", str(target["bytes"]), "--proto", "=scp", "--netrc-file", str(login),
-         "scp://%s:%d%s" % (addr, service["port"], target["path"])],
+         "--max-filesize", str(target["bytes"]), "--proto", "=" + protocol, "--netrc-file", str(login),
+         "%s://%s:%d%s" % (protocol, addr, service["port"], target["path"])],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         env={"PATH": "/usr/bin:/bin", "HOME": str(home), "CURL_HOME": str(home)}, timeout=20, check=False)
     if download.returncode == 67:
@@ -154,7 +157,7 @@ def read_service(service: dict[str, Any], authorize=None, *, cfg=None, device_pr
             return _telnet(service, result)
         if protocol == "file" and "device_index" in service:
             return _device_file(service, result, cfg, device_probe)
-        if protocol in ("file", "scp"):
+        if protocol in ("file", "scp", "sftp"):
             return _sample(service, result, cfg)
         if protocol == "tcp":
             with socket.create_connection((service["ip"], service["port"]), timeout=5):

@@ -129,3 +129,16 @@ def test_named_only_read_needs_a_lease_and_never_claims_run_readiness(fake_env):
     assert actual["services"][0]["ok"] is None and actual["services"][1]["registered"] is False
     for wrong in ({"services":[]},{"services":["file","file"]},{"device_build":"unexpected"},{"services_only":1}):
         assert not gw.call(ALICE,"env_prepare",{**lease,**read,**wrong})["ok"]
+
+
+def test_ssh_transfers_bind_each_protocol_separately_and_require_an_exact_resource():
+    archive = dict(host="files",ip="192.0.2.44",port=2222,auth_ref="vault:archive",
+                   file=dict(path="/sample.gz",bytes=19,sha256="c"*64))
+    entries = _services([dict(archive,name=protocol,proto=protocol) for protocol in ("scp","sftp")])
+    checks = [read_service(entry) for entry in entries]
+    assert len({r["binding_sha256"] for r in checks}) == 2
+    assert all(r["ok"] is None for r in checks)
+    for entry in entries:
+        for missing in ("auth_ref","file"):
+            with pytest.raises(ConfigError):
+                _services([{k:v for k,v in entry.items() if k!=missing}])

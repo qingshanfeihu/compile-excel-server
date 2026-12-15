@@ -6,6 +6,7 @@ OS account login or file enumeration is part of the interface. Uses the framewor
 import argparse
 import hashlib
 import hmac
+import io
 import ipaddress
 import json
 import logging
@@ -141,14 +142,45 @@ def http_handler(files):
     return Samples
 
 
-def scp_handler(key, account, password, route, payload):
+def archive_handler(key, account, password, route, payload):
     name = Path(route).name
     require(name.isascii() and name and all(c.isalnum() or c in "-._" for c in name))
+
+    class Archive(paramiko.SFTPServerInterface):
+        def canonicalize(self, path):
+            return route if path == route else "/"
+
+        def stat(self, path):
+            if path != route:
+                return paramiko.SFTP_NO_SUCH_FILE
+            item = paramiko.SFTPAttributes()
+            item.st_size = len(payload)
+            item.st_mode = stat.S_IFREG | 0o444
+            item.st_mtime = item.st_atime = 0
+            return item
+
+        lstat = stat
+
+        def open(self, path, flags, attr):
+            if path != route or flags & (os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC | os.O_EXCL):
+                return paramiko.SFTP_PERMISSION_DENIED
+            handle = paramiko.SFTPHandle(flags)
+            handle.readfile = io.BytesIO(payload)
+            return handle
 
     class OnlySample(paramiko.ServerInterface):
         def __init__(self):
             self.begin = threading.Event()
             self.attempted = False
+            self.sftp = False
+
+        def check_channel_subsystem_request(self, channel, subsystem):
+            if self.begin.is_set() or subsystem != "sftp":
+                return False
+            self.sftp = super().check_channel_subsystem_request(channel, subsystem)
+            if self.sftp:
+                self.begin.set()
+            return self.sftp
 
         def get_allowed_auths(self, username):
             return "password"
@@ -182,11 +214,15 @@ def scp_handler(key, account, password, route, payload):
             transport = paramiko.Transport(self.request)
             try:
                 transport.add_server_key(key)
+                transport.set_subsystem_handler("sftp", paramiko.SFTPServer, Archive)
                 transport.start_server(server=server)
                 channel = transport.accept(7)
                 if channel is None or not server.begin.wait(6):
                     return
                 channel.settimeout(6)
+                if server.sftp:
+                    transport.join(15)
+                    return
                 if channel.recv(1) != b"\0":
                     return
                 channel.sendall(("C0444 %d %s\n" % (len(payload), name)).encode("ascii"))
@@ -218,7 +254,7 @@ def serve(base, cfg):
     route = cfg["archive"]
     require(route not in cfg.get("http_paths", []))
     hosts = [Access(ip, cfg["telnet"], clients, Telnet),
-             Access(ip, cfg["scp"], clients, scp_handler(key, account, password, route, data[route]))]
+             Access(ip, cfg["scp"], clients, archive_handler(key, account, password, route, data[route]))]
     if "http" in cfg:
         entries = {p: data[p] for p in cfg["http_paths"]}
         entries["/health"] = b"ready\n"

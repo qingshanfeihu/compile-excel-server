@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 _SAFE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-SERVICE_PROTOS = ("http", "https", "tcp", "udp", "dns", "telnet", "scp", "file")
+SERVICE_PROTOS = ("http", "https", "tcp", "udp", "dns", "telnet", "scp", "sftp", "file")
 
 
 class ConfigError(ValueError):
@@ -161,16 +161,16 @@ def _services(raw: Any) -> tuple[dict[str, Any], ...]:
                     any(p in (".", "..", "") for p in path[1:].split("/"))):
                 raise ConfigError(f"{where}.probe_path 须为命名 HTTP 服务的检查路径，不能同时指定文件")
             service["probe_path"] = path
-        if proto == "scp" and not ("auth_ref" in item and "file" in item):
-            raise ConfigError(f"{where} SCP 需要文件和本地认证引用")
+        if proto in ("scp", "sftp") and not ("auth_ref" in item and "file" in item):
+            raise ConfigError(f"{where} {proto.upper()} 需要文件和本地认证引用")
         if "auth_ref" in item:
-            if ("name" not in service or proto not in ("https", "scp") or
+            if ("name" not in service or proto not in ("https", "scp", "sftp") or
                     not re.fullmatch(r"vault:[a-zA-Z0-9_.-]{1,100}", str(item["auth_ref"]))):
-                raise ConfigError(f"{where}.auth_ref 只接受已命名的 HTTPS 或 SCP 服务的本地凭据引用")
+                raise ConfigError(f"{where}.auth_ref 只接受已命名的 HTTPS、SCP 或 SFTP 服务的本地凭据引用")
             service["auth_ref"] = item["auth_ref"]
         if "file" in item:
             file = item["file"]
-            if ("name" not in service or proto not in ("http", "https", "file", "scp") or not isinstance(file, dict)
+            if ("name" not in service or proto not in ("http", "https", "file", "scp", "sftp") or not isinstance(file, dict)
                     or set(file) != {"path", "bytes", "sha256"} or not isinstance(file["path"], str)
                     or not re.fullmatch(r"/[A-Za-z0-9_./~-]{1,511}", file["path"])
                     or ".." in file["path"].split("/") or file["path"].startswith("//")
