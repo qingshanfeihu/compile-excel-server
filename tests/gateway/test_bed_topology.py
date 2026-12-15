@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import importlib
+import hashlib
+import json
 import sys
 import textwrap
 
@@ -86,6 +88,7 @@ def test_collect_builds_the_bed_facts_the_authoring_gates_read(fake_env, monkeyp
     assert not any(c.startswith("10.4.") for d in topo["devices"] for c in d.get("ipv4") or [])
     assert result["observation"]["unreachable_devices"] == ["192.0.2.71"]
     assert result["observation"]["unprobed_devices"] == ["APV1"]
+    assert result["observation"]["interfaces_sha256"] is None
     assert topo["_bed"] == {"conf": cfg.conf_name, "build": cfg.build}
     assert len(result["sha256"]) == 64 and "APV0" in result["rag_md"]
 
@@ -129,6 +132,25 @@ def test_incomplete_interface_read_does_not_count_as_probed(fake_env, monkeypatc
         **(fault if args[-1] == 0 else {})})
     result = gw.call(ALICE, "bed_topology", _lease(gw))
     assert result["observation"]["unprobed_devices"] == ["APV0"]
+
+
+def test_fingerprint_includes_management_and_requires_the_actual_connection_address(fake_env, monkeypatch):
+    cfg = fake_env["gateway"].cfg
+    cfg.conf_path.write_text(CONF, encoding="utf-8")
+    monkeypatch.setattr(bed, "_local", lambda _: "")
+    def observed(hosts):
+        return bed.collect(cfg, hosts=lambda _: hosts, reachable=lambda _: True,
+                           probe_show_ip=lambda i: SHOW_IP.replace(".70 ", f".{70 + i} "))["observation"]
+    addresses = {"routera": ["10.4.0.206/16", "203.0.113.206/24"],
+                 "server231": ["10.4.0.231/16", "192.0.2.231/24"],
+                 "apv0": ["192.0.2.70/24", "203.0.113.70/24", "3ffd::70/64"],
+                 "apv1": ["192.0.2.71/24", "203.0.113.71/24", "3ffd::70/64"]}
+    expected = hashlib.sha256(json.dumps(addresses, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    facts = observed(HOSTS)
+    assert facts["interfaces_sha256"] == expected and not facts["unprobed_devices"]
+    wrong = {**HOSTS["routera"], "output": HOSTS["routera"]["output"].replace("10.4.0.206", "10.4.0.207")}
+    assert observed({**HOSTS, "routera": wrong})["interfaces_sha256"] is None
+    assert observed({"routera": HOSTS["routera"]})["interfaces_sha256"] is None
 
 
 def test_agent_takes_exactly_one_literal_framework_credential(tmp_path):

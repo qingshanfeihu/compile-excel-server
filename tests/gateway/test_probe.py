@@ -45,9 +45,11 @@ def test_device_authentication_refusal_blocks_further_contacts_in_the_running_ga
     monkeypatch.setattr(framework, "device_reachable", lambda *a, **kw: True)
     first = gateway.call(ALICE, "env_prepare", lease)
     assert first["ok"] is False and first["reached_device"] is False
+    assert first["authentication_failed"] is True
     for index in (0, 1):
         again = gateway.call(ALICE, "probe_show", {**lease, "command":"show version", "device_index":index})
         assert not again["ok"]
+        assert again["authentication_failed"] is True
     assert not gateway.call(ALICE, "bed_topology", lease)["ok"]
     assert calls == ["probe"]
 

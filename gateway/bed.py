@@ -79,6 +79,27 @@ def apv_overlay(gen: Any, conf: Any, show_ip: dict[int, str]) -> dict[str, Any]:
     return {"applies_to": {"device_ssh_ips": list(conf.device_ips)}, "devices": devices}
 
 
+def interface_fingerprint(gen: Any, conf: Any, hosts: dict[str, Any],
+                          live: dict[str, Any], verified: set[str]) -> str | None:
+    """Bind the live interfaces, including the management network omitted from authoring."""
+    rows: dict[str, list[str]] = {}
+    for key, endpoint in conf.hosts.items():
+        name = gen.canonical_device_name(key).lower()
+        addresses = [a.cidr for a in hosts.get(key, ()) if not a.cidr.lower().startswith("fe80:")]
+        if name in rows or endpoint.split("/")[0] not in [c.split("/")[0] for c in addresses]:
+            return None
+        rows[name] = sorted(addresses)
+    if not verified or len(verified) != len(conf.device_ips):
+        return None
+    for item in live["devices"]:
+        name = item["name"].lower()
+        if name in rows or item["name"] not in verified:
+            return None
+        rows[name] = sorted(item["ipv4"] + item["ipv6"])
+    data = json.dumps(rows, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
 def collect(cfg: GatewayConfig, *, hosts: Callable[[dict[str, str]], dict[str, Any]],
             probe_show_ip: Callable[[int], str], reachable: Callable[[str], bool]) -> dict[str, Any]:
     gen = _generator()
@@ -125,6 +146,7 @@ def collect(cfg: GatewayConfig, *, hosts: Callable[[dict[str, str]], dict[str, A
         if matched:
             verified.add(name)
     observation = {
+        "interfaces_sha256": interface_fingerprint(gen, conf, host_addresses, live, verified),
         "device_probes": probes,
         "unprobed_devices": [name for name in topology.pop("_unprobed_this_run", []) if name not in verified],
         "host_key_mismatch_devices": sorted(gen.canonical_device_name(k)

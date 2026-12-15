@@ -44,6 +44,10 @@ class ToolError(RuntimeError):
     pass
 
 
+class DeviceAuthenticationRefused(ToolError):
+    pass
+
+
 # The tools that start a runner and share the request protocol, with the argument that carries their bytes.
 SUBMIT_TOOLS = {"case_submit": "xlsx_b64", "build_install": "install_b64"}
 # The request journal's module of an install task (a workbook's is its staging module).
@@ -180,7 +184,8 @@ TOOL_SPECS: list[dict[str, Any]] = [
                     "(reachability, VIP and trigger-host choice, real-server addresses) read it. "
                     "services lists the bed's standing services from the gateway config "
                     "({host, ip, proto, port, note}; proto is http/https/tcp/udp/dns; empty when "
-                    "none are configured). Cached on the gateway; refresh=true re-probes. Needs "
+                    "none are configured). observation.interfaces_sha256 binds all probed interfaces, "
+                    "including management addresses. Cached for this lease; refresh=true re-probes. Needs "
                     "your lease.",
      "input_schema": _schema({**LEASE_PROPS, "refresh": {"type": "boolean"}},
                              ["lease_id", "token"])},
@@ -303,6 +308,7 @@ class Gateway:
                        request_id=args.get("request_id"),stage=stage,reached_device=reached,
                        reason=framework.redact(str(exc)[:500], secrets))
             return framework.redact({"ok": False, "error": str(exc), "stage":stage,"reached_device":reached,
+                                     **({"authentication_failed": True} if isinstance(exc, DeviceAuthenticationRefused) else {}),
                                      **({'request_record':'none'} if name in SUBMIT_TOOLS and not args.get('request_id') else {}),
                                      **({"problems": problems} if problems else {})}, secrets)
         finally:
@@ -540,7 +546,7 @@ class Gateway:
     # ── 环境自检 ──────────────────────────────────────────
     def _check_device_login(self) -> None:
         if self._device_login_blocked:
-            raise ToolError("device authentication was refused; check the device section before restarting the gateway")
+            raise DeviceAuthenticationRefused("device authentication was refused; check the device section before restarting the gateway")
 
     def _device_probe(self, command: str, index: int) -> dict[str, Any]:
         self._check_device_login()
