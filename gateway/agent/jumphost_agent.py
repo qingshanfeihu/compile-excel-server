@@ -411,6 +411,64 @@ def op_hosts(req):
     return {"hosts": out}
 
 
+def stage_bytes(sftp, target, url, expected, download):
+    """Verify a pinned image on the file server, including the already-present path."""
+    import errno
+    import hashlib
+    import secrets
+    import stat
+
+    def measure(path):
+        sha = hashlib.sha256()
+        total = 0
+        with sftp.open(path, "rb") as source:
+            for chunk in iter(lambda: source.read(1 << 20), b""):
+                total += len(chunk)
+                sha.update(chunk)
+        return total, sha.hexdigest()
+
+    try:
+        current = sftp.lstat(target)
+    except IOError as exc:
+        if exc.errno != errno.ENOENT:
+            raise
+    else:
+        if not stat.S_ISREG(current.st_mode) or not current.st_size:
+            return {"error": "existing image is not a nonempty regular file"}
+        result = {"status": "present", "path": target, "bytes": current.st_size}
+        if expected:
+            size, actual = measure(target)
+            if not size or actual != expected or size != current.st_size:
+                return {"error": "existing image does not match the registered SHA-256"}
+            result["sha256"] = actual
+        return result
+
+    partial = target + ".part-" + secrets.token_hex(10)
+    pending = False
+    try:
+        with download(url, timeout=60) as response, sftp.open(partial, "wx") as out:
+            pending = True
+            out.set_pipelined(True)
+            digest = hashlib.sha256()
+            written = 0
+            for chunk in iter(lambda: response.read(1 << 20), b""):
+                out.write(chunk)
+                digest.update(chunk)
+                written += len(chunk)
+        if not written:
+            return {"error": "the build repository returned an empty image"}
+        actual = digest.hexdigest()
+        if expected and (actual != expected or measure(partial) != (written, expected)):
+            return {"error": "staged image does not match the registered SHA-256"}
+        # Standard SFTP rename fails if another process has already published a file.
+        sftp.rename(partial, target)
+        pending = False
+        return {"status": "fetched", "path": target, "bytes": written, "sha256": actual, "source": url}
+    finally:
+        if pending:
+            sftp.remove(partial)
+
+
 def op_stage_image(req):
     """build_install 的镜像落位：InfoTest 的升级用例只在床内文件服务器（stage_dir）上没有镜像时才从它的镜像库下载，
     镜像库不一定有被测构建；这里像 InfoTest 的调度一样先把构建库里的镜像放到那里。文件已在且非空就不动（同升级用例的
@@ -443,37 +501,15 @@ def op_stage_image(req):
             return {"error": "host_key_mismatch", "host": req.get("host")}
         transport.auth_password(user, password)
         sftp = paramiko.SFTPClient.from_transport(transport)
-        target, partial = folder + "/" + image, folder + "/." + image + ".part"
-        try:
-            size = sftp.stat(target).st_size
-        except IOError:
-            size = None
-        if size:
-            return {"status": "present", "path": target, "bytes": size}
-        written = 0
-        digest = hashlib.sha256()
-        with urllib.request.urlopen(url, timeout=60) as response, sftp.open(partial, "wb") as out:
-            out.set_pipelined(True)
-            while True:
-                chunk = response.read(1 << 20)
-                if not chunk:
-                    break
-                out.write(chunk)
-                digest.update(chunk)
-                written += len(chunk)
-        if written == 0:
-            sftp.remove(partial)
-            return {"status": "failed", "error": "the build repository returned an empty image", "source": url}
-        if size is not None:
-            sftp.remove(target)
-        sftp.rename(partial, target)
-        sftp.chmod(target, 0o777)
+        result = stage_bytes(sftp, folder + "/" + image, url, req.get("expected_sha256"), urllib.request.urlopen)
+        if "error" in result:
+            return result
         pins.setdefault(ip, fingerprint)
         if pins_path:
             with open(pins_path + ".tmp", "w") as fh:
                 json.dump(pins, fh, sort_keys=True)
             os.replace(pins_path + ".tmp", pins_path)
-        return {"status": "fetched", "path": target, "bytes": written, "sha256": digest.hexdigest(), "source": url}
+        return result
     finally:
         transport.close()
 
@@ -482,8 +518,15 @@ OPS = {"results": op_results, "probe": op_probe, "hosts": op_hosts, "stage_image
 
 
 def main():
+    expected = None
+    if len(sys.argv) > 1:
+        if len(sys.argv) != 3 or sys.argv[1] != "--image-sha256" or not re.fullmatch("[0-9a-f]{64}", sys.argv[2]):
+            return 2
+        expected = sys.argv[2]
     try:
         req = json.loads(sys.stdin.read() or "{}")
+        if expected and (req.get("op") != "stage_image" or req.get("expected_sha256") != expected):
+            raise ValueError("the image digest does not match the launch")
         handler = OPS.get(req.get("op"))
         if handler is None:
             result = {"error": "unknown op"}
@@ -492,6 +535,8 @@ def main():
     except Exception as exc:  # noqa: BLE001 — 代理边界：只回异常类型与消息
         result = {"error": "%s: %s" % (type(exc).__name__, exc)}
     sys.stdout.write(json.dumps(result) + "\n")
+    if expected and (result.get("status") not in ("present", "fetched") or result.get("sha256") != expected):
+        return 2
     return 0
 
 

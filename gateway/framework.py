@@ -355,12 +355,16 @@ def launch_run(cfg: GatewayConfig, task_id: str, module: str, autoid: str, build
 def stage_request(cfg: GatewayConfig, image: str) -> dict[str, Any] | None:
     """The agent request that puts the image on the bed's file server before the upgrade cases look for it, or None when
     the gateway declares no build repository (the cases then download from InfoTest's own image mirror only)."""
+    expected = cfg.upgrade_image_sha256.get(image)
+    if cfg.upgrade_image_sha256 and not expected:
+        raise FrameworkError("the selected image has no registered SHA-256")
     if not cfg.upgrade_image_source:
         return None
     ip = read_conf(cfg).get("env", cfg.upgrade_stage_host, fallback="").split(",")[0].strip()
     if not re.match(r"^[0-9a-fA-F.:]{3,45}$", ip):
         raise FrameworkError(f"the framework conf [env] has no address for the image host {cfg.upgrade_stage_host}")
     return {"op": "stage_image", "apv_src": str(cfg.apv_src), "host": cfg.upgrade_stage_host, "ip": ip,
+            **({"expected_sha256": expected} if expected else {}),
             "dir": cfg.upgrade_stage_dir, "image": image, "source": cfg.upgrade_image_source,
             "pins": str(cfg.state_dir / "bed_host_key_pins.json")}
 
@@ -377,9 +381,12 @@ def launch_install(cfg: GatewayConfig, task_id: str, cases: list[tuple[str, Path
         request = task_paths(cfg, task_id)["stage"]
         _write_json(request, stage)
         q = shlex.quote
-        # The agent's one-line JSON answer lands in the task log; the cases run either way and report a missing image.
-        before = [f"IST_APV_SRC={q(str(cfg.apv_src))} {q(str(cfg.py38))} {q(str(AGENT))} < {q(str(request))} "
-                  f">> {q(str(task_paths(cfg, task_id)['log']))} 2>&1 || true"]
+        # A pinned build must pass staging before pytest can run. Preserve the task's final status on failure.
+        digest = stage.get("expected_sha256")
+        verify = f" --image-sha256 {q(digest)}" if digest else ""
+        gate = "&&" if digest else "|| true"
+        before = [f"IST_APV_SRC={q(str(cfg.apv_src))} {q(str(cfg.py38))} {q(str(AGENT))}{verify} < {q(str(request))} "
+                  f">> {q(str(task_paths(cfg, task_id)['log']))} 2>&1 {gate}"]
     _launch(cfg, task_id, [stg / source.name for _, source in cases], build, bed_lock_fd, {"test_build": image}, before)
 
 

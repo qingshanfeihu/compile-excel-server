@@ -68,6 +68,7 @@ class GatewayConfig:
     # 升级用例从床内文件服务器（conf [env] 的 stage_host，目录 stage_dir）取镜像，没有才去 InfoTest 的镜像库下载；
     # 配了构建库 image_source（镜像所在目录的 http 地址）时，runner 先像 InfoTest 的调度那样把镜像放到那里
     upgrade_image_source: str = ""
+    upgrade_image_sha256: dict[str, str] = field(default_factory=dict)
     upgrade_stage_host: str = "server231"
     upgrade_stage_dir: str = "/var/www/html"
 
@@ -180,6 +181,14 @@ def load(path: Path) -> GatewayConfig:
     image_source = str(upgrade.get("image_source") or "")
     if image_source and not re.match(r"^https?://[A-Za-z0-9.:-]+(/[A-Za-z0-9._~%/-]*)?$", image_source):
         raise ConfigError(f"upgrade.image_source 只能是构建库里镜像所在目录的 http(s) 地址：{image_source!r}")
+    image_sha256 = upgrade.get("image_sha256", {})
+    if "image_sha256" in upgrade and (
+        not image_source or not isinstance(image_sha256, dict) or not image_sha256 or
+        any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,200}\.(click|array)", name) or ".." in name
+            or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            for name, digest in image_sha256.items())
+    ):
+        raise ConfigError("upgrade.image_sha256 需要 image_source 和非空的镜像文件名到 64 位小写 SHA-256 的映射")
     stage_dir = str(upgrade.get("stage_dir") or "/var/www/html")
     if not re.match(r"^/[A-Za-z0-9._/-]*$", stage_dir) or ".." in stage_dir:
         raise ConfigError(f"upgrade.stage_dir 必须是绝对路径：{stage_dir!r}")
@@ -240,6 +249,7 @@ def load(path: Path) -> GatewayConfig:
         upgrade_dir=upgrade_dir,
         upgrade_cases=tuple(_safe(case, "upgrade.cases") for case in upgrade_cases),
         upgrade_image_source=image_source,
+        upgrade_image_sha256=image_sha256,
         upgrade_stage_host=_safe(upgrade.get("stage_host") or "server231", "upgrade.stage_host"),
         upgrade_stage_dir=stage_dir,
     )

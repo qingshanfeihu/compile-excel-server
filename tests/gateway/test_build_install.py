@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import itertools
 import json
 import os
 import time
 
 from gateway import framework, prune
+from gateway.agent.jumphost_agent import stage_bytes
 
 from test_gateway import ALICE, _lease, _wait_done
 
@@ -245,6 +247,54 @@ def test_without_a_build_repository_the_runner_does_not_stage(fake_env):
     submitted = _install(gw, _lease(gw), _request())
     assert submitted["ok"] and submitted["image_staging"] is None, submitted
     assert "jumphost_agent.py" not in framework.task_paths(gw.cfg, submitted["task_id"])["runner"].read_text(encoding="utf-8")
+
+
+def test_pinned_image_failure_cannot_launch_a_device_case(fake_env):
+    settings = ('[upgrade]\nimage_source = "http://192.0.2.50/builds/"\n'
+                f'[upgrade.image_sha256]\n"{IMAGE}" = "{"1" * 64}"\n')
+    gw = _with_upgrade(fake_env, settings, "[env]\nserver231 = 127.0.0.1, files\n")
+    _upgrade_cases(fake_env["apv"])
+    lease = _lease(gw)
+    rejected = _install(gw, lease, _request(image="other-" + BUILD + ".click"))
+    assert not rejected["ok"] and rejected["stage"] == "precheck" and not rejected["reached_device"]
+    submitted = _install(gw, lease, _request())
+    assert submitted["ok"]
+    status = _wait_done(gw, ALICE, submitted["task_id"])
+    assert status["rc"] != 0
+    paths = framework.task_paths(gw.cfg, submitted["task_id"])
+    assert not paths["junit"].exists()
+    assert not (fake_env["apv"] / "fake_results.json").exists()
+
+
+def test_pinned_image_is_read_back_and_never_replaces_an_existing_file(tmp_path):
+    class Files:
+        lstat = staticmethod(os.lstat)
+        remove = staticmethod(os.remove)
+        rename = staticmethod(os.rename)
+
+        @staticmethod
+        def open(path, mode):
+            if mode == "rb":
+                return open(path, "rb")
+            assert mode == "wx"
+            out = open(path, "xb")
+            out.set_pipelined = lambda enabled: None
+            return out
+
+    target = tmp_path / IMAGE
+    payload = b"synthetic image"
+    expected = hashlib.sha256(payload).hexdigest()
+    stage = lambda b: stage_bytes(Files(), str(target), "synthetic", expected, lambda *a, **kw: io.BytesIO(b))
+    assert "error" in stage(b"wrong")
+    assert list(tmp_path.iterdir()) == []
+    assert stage(payload)["sha256"] == expected
+    assert target.read_bytes() == payload
+    target.chmod(0o600)
+    assert stage(b"unused")["status"] == "present"
+    target.write_bytes(b"prior image")
+    assert "error" in stage(payload)
+    assert target.read_bytes() == b"prior image" and target.stat().st_mode & 0o777 == 0o600
+    assert list(tmp_path.iterdir()) == [target]
 
 
 def test_a_build_repository_without_the_image_host_in_the_conf_is_refused_before_the_bed(fake_env):
