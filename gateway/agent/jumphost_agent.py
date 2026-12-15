@@ -254,17 +254,22 @@ def _probe_wire_capture(chunks):
 
 
 def _response_digest(command, frame, prompt, complete):
-    """Return the digest of a single complete response, never the file or a substring."""
+    """Hash the entire response without its transport echo, blank framing and final prompt."""
     import hashlib
     end = prompt.search(frame) if complete else None
     if not end or end.end() != len(frame):
         return None
-    lines = [line for line in frame[:end.start()].splitlines() if line.strip()]
-    if lines and lines[0].strip() == command:
-        lines = lines[1:]
-    if len(lines) != 1 or lines[0].strip() == command or "\ufffd" in lines[0]:
+    lines = frame[:end.start()].strip("\r\n").splitlines()
+    if not lines or not command:
         return None
-    return hashlib.sha256(lines[0].encode("utf-8")).hexdigest()
+    echoed = lines[0] == command or (lines[0].endswith(command) and prompt.fullmatch(lines[0][:-len(command)]))
+    start = 1 if echoed else 0
+    while start < len(lines) and not lines[start]:
+        start += 1
+    lines = lines[start:]
+    if not lines or len(lines) > 32 or any("\ufffd" in s for s in lines):
+        return None
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
 
 
 def _no_page_accepted(reply, prompt):
@@ -350,7 +355,7 @@ def op_probe(req):
     if cmd.startswith('curl "file://'):
         digest = _response_digest(cmd, out, prompt, complete)
         if digest:
-            result["response_line_sha256"] = digest
+            result["response_sha256"] = digest
     if not complete:
         # 等不到设备提示符：输出可能不全，不能当完整回显用
         result["truncated"] = True

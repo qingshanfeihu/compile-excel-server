@@ -159,13 +159,25 @@ def test_only_a_single_complete_registered_response_establishes_a_protocol_rejec
         assert _response_digest(command,raw,prompt,True)!=digest
     assert _response_digest(command,frame,prompt,False) is None
     service={"proto":"file","file":{"sha256":"b"*64}}
-    result={"reached_device":True,"response_line_sha256":digest}
+    result={"reached_device":True,"response_sha256":digest}
     declaration={"response_sha256":digest,"source":"src:"+"c"*64,"applications":["file"]}
     assert _recorded_rejection([declaration],service,result)==declaration
     for invalid in ([],[declaration,declaration],None,[{**declaration,"applications":["other"]}],
                     [{**declaration,"source":None}],[{**declaration,"applications":["file","file"]}]):
         assert _recorded_rejection(invalid,service,result) is None
     for patch in ({"truncated":True},{"syntax_error":True},{"reached_device":False},{"authentication_failed":True},
-                  {"error":"unknown"},{"response_line_sha256":"0"*64}):
+                  {"error":"unknown"},{"response_sha256":"0"*64}):
         assert _recorded_rejection([declaration],service,{**result,**patch}) is None
     assert _recorded_rejection([declaration],{**service,"file":{"sha256":digest}},result) is None
+
+
+def test_registered_multiline_refusal_requires_the_entire_frame_and_never_an_extra_line():
+    prompt=re.compile(r"(?:^|[\r\n])\[test box\]#[ \t]*$")
+    command="read fixture"
+    target="Example protocol unavailable.\nRead cancelled."
+    checksum=hashlib.sha256(target.encode()).hexdigest()
+    frame="\r\n[test box]#"+command+"\r\r\n"+target.replace("\n","\r\n")+"\r\n\r\n[test box]#"
+    assert _response_digest(command,frame,prompt,True)==checksum
+    assert _response_digest(command,frame,prompt,False) is None
+    for change in (" Read cancelled.", "Read cancelled.\r\nextra", "", "Read cancelled.\r\n."):
+        assert _response_digest(command,frame.replace("Read cancelled.",change),prompt,True)!=checksum

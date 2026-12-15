@@ -96,7 +96,7 @@ def _sample(service, result, cfg):
 
 def _recorded_rejection(bindings, service, reply):
     """A product profile may bind an entire response to an explicit protocol refusal."""
-    digest = reply.get("response_line_sha256")
+    digest = reply.get("response_sha256")
     if (not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest) or
             digest == service['file']['sha256'] or not isinstance(bindings, list) or
             reply.get("reached_device") is not True or any(reply.get(k) for k in
