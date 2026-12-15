@@ -63,6 +63,8 @@ cexg sample-config > ~/.config/cexg/gateway.toml
 
 ### 第三步：自检并启动
 
+0.5.7 的安装结果可在 `cases[].read_timeouts` 列出本任务会话尾部的 `IST_READ_UNTIL_TIMEOUT` 记录。每项含等待秒数 `seconds`、是否等待重启确认 `reboot_confirmation` 和是否读取版本 `version_read`。该字段不带命令和提示符。未见标记不能证明没有超时。超时后设备可能仍在处理，不能据此再次发送安装请求。运行器原判和设备当前构建分别核对。
+
 0.5.6 起，`bed_topology` 的 `observation.interfaces_sha256` 由本次探测生成。将设备名转成小写，按名称排序，每个名称对应升序的 CIDR 数组，包含管理接口，排除主机回环及本地链路 IPv6 地址。对无多余空白的 UTF-8 JSON 对象取 SHA-256。主机没有回报连接地址、名称冲突或被测设备没有全部核实，摘要为空。执行器可要求该值等于清单接口以同一规则计算出的摘要。设备认证被拒后，网关对受阻的探测返回 `authentication_failed=true`。
 
 0.5.5 起，`bed_topology` 在 `observation.device_probes` 中按设备顺序返回本次是否取得完整输出、解析出的接口数、管理地址是否匹配和拓扑是否匹配。设备回显截断、接口无法解析、管理地址不属于该设备或最终拓扑与回读不一致时，设备仍列在 `unprobed_devices`。缓存仅在同一网关进程、同一租约内复用，`refresh=true` 会重新读取。

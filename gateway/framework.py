@@ -571,6 +571,30 @@ SESSION_MAX_FILES = 8
 SESSION_MAX_CHARS = 12000
 
 
+# The framework writes one structured marker with Python repr fields on a read deadline.
+# Do not export the command or prompt. Either may carry private data.
+_REPR_STRING = r"""(?:'(?:[^'\\\r\n]|\\.)*'|"(?:[^"\\\r\n]|\\.)*")"""
+_READ_TIMEOUT = re.compile(
+    rf"\[IST_READ_UNTIL_TIMEOUT\] expected=(?P<expected>{_REPR_STRING}) "
+    rf"timeout=(?P<seconds>\d{{1,8}}(?:\.\d{{1,6}})?) cmd=(?P<command>{_REPR_STRING}|None)")
+
+
+def install_read_timeouts(sessions: dict[str, str]) -> list[dict[str, Any]]:
+    """Observations from the task's own session tails. They are never installation verdicts."""
+    events = []
+    for text in sessions.values():
+        for line in text.splitlines():
+            match = _READ_TIMEOUT.fullmatch(line)
+            if not match:
+                continue
+            events.append({
+                "seconds": float(match["seconds"]),
+                "reboot_confirmation": match["expected"] == "'Rebooting'" and match["command"] == "'YES'",
+                "version_read": match["command"] == "'show version'",
+            })
+    return events
+
+
 def case_sessions(base: Path, case_id: str, max_files: int = SESSION_MAX_FILES,
                   max_chars: int = SESSION_MAX_CHARS) -> dict[str, str]:
     """The session dumps of this case in this run: name -> its last max_chars characters.

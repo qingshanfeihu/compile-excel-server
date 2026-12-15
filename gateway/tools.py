@@ -821,6 +821,10 @@ class Gateway:
             # （0.4.7）：框架日志只记发出的命令，核验方要从会话里看“通过”是否建立在被设备拒绝的命令上
             if base is not None:
                 case["sessions"] = framework.case_sessions(base, case_id)
+                if task["module"] == INSTALL_MODULE and framework.is_install_staging(self.cfg, task["staging_dir"]):
+                    timeouts = framework.install_read_timeouts(case["sessions"])
+                    if timeouts:
+                        case["read_timeouts"] = timeouts
             cases.append(case)
         if "error" in queried:
             channel = "query_error"

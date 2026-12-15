@@ -113,6 +113,31 @@ def test_a_failed_upgrade_case_reports_fail_with_its_log_and_sessions(fake_env):
     assert folder.is_dir()
 
 
+def test_install_reports_structured_read_deadlines_only_for_the_affected_case(fake_env):
+    gw = fake_env["gateway"]
+    _upgrade_cases(fake_env["apv"])
+    submitted = _install(gw, _lease(gw), _request())
+    _wait_done(gw, ALICE, submitted["task_id"])
+    task = gw.state.task(submitted["task_id"])
+    base = framework.delivery_report_base(gw.cfg, task["staging_dir"])
+    case, other = submitted["case_ids"]
+    (base / case / "device.txt").write_bytes(
+        b"[IST_READ_UNTIL_TIMEOUT] expected='Rebooting' timeout=80 cmd='YES'\r\n"
+        b"[IST_READ_UNTIL_TIMEOUT] expected='synthetic' timeout=2.5 cmd='show version'\r\n"
+        b"the word timeout or Rebooting in ordinary output is not a record\n"
+        b"[IST_READ_UNTIL_TIMEOUT] expected='Rebooting' timeout=1 cmd='YES' extra\n"
+        b"[IST_READ_UNTIL_TIMEOUT] expected='synthetic' timeout=2 cmd='private input'\n")
+    answer = gw.call(ALICE, "case_results", {"task_id": submitted["task_id"]})
+    rows = {item["case_id"]: item for item in answer["cases"]}
+    assert rows[case]["read_timeouts"] == [
+        {"seconds": 80, "reboot_confirmation": True, "version_read": False},
+        {"seconds": 2.5, "reboot_confirmation": False, "version_read": True},
+        {"seconds": 2, "reboot_confirmation": False, "version_read": False},
+    ]
+    assert "read_timeouts" not in rows[other]
+    assert rows[case]["result"] == rows[other]["result"] == "PASS"
+
+
 def test_an_inconsistent_install_request_is_refused_at_admission_without_touching_the_bed(fake_env):
     gw = fake_env["gateway"]
     _upgrade_cases(fake_env["apv"])
