@@ -147,11 +147,17 @@ def _device_file(service, result, cfg, probe):
     if (not re.fullmatch(r"/[A-Za-z0-9_./-]{1,150}", target["path"]) or
             any(part in ("", ".", "..") for part in target["path"][1:].split("/")) or target["bytes"] > 4096):
         return result
-    reply = probe('curl "file://' + target["path"] + ' --silent --show-error --max-filesize 4096"', device)
+    # Keep the registered file request unchanged. The agent caps the terminal frame instead.
+    command = 'curl "file://' + target["path"] + '"'
+    reply = probe(command, device)
+    result["file_command_sha256"] = hashlib.sha256(command.encode("utf-8")).hexdigest()
     result.update(file_read=reply.get('reached_device') is True, file_truncated=reply.get('truncated') is True,
                   file_syntax_error=reply.get('syntax_error') is True)
     if (not reply.get("reached_device") or reply.get("truncated") or reply.get("error") or reply.get("syntax_error")):
         return result
+    if "response_sha256" in reply:
+        result["response_sha256"] = reply["response_sha256"]
+        result["response_lines"] = reply.get("response_lines", [])
     denied = _recorded_rejection(profile.get("file_rejections"), service, reply)
     if denied is not None:
         return dict(result, available=False, ok=False, client_rejection=denied)

@@ -113,6 +113,16 @@ def _probe(monkeypatch, output_chunks, command="show running-config"):
                                     "command": command})
 
 
+def test_device_file_reply_is_bounded_at_the_reader_without_changing_the_command(monkeypatch):
+    from hashlib import sha256
+    cmd='curl "file:///example.txt"'
+    reply = _probe(monkeypatch,[cmd+"\r\n","Alpha\r\n","Beta\r\nAPV#"],cmd)
+    assert reply['response_sha256']==sha256(b"Alpha\nBeta").hexdigest()
+    assert reply['response_lines']==[sha256(s).hexdigest() for s in (b"Alpha",b"Beta")]
+    large = _probe(monkeypatch,[cmd+"\r\n","A"*8192,"\r\nAPV#"],cmd)
+    assert large['truncated'] and 'response_sha256' not in large
+
+
 def test_output_with_hash_lines_arriving_in_chunks_is_read_to_the_prompt(monkeypatch):
     out = _probe(monkeypatch, [
         "show running-config\r\n", "# generated config\r\nslb real http r1 192.0.2.1 80\r\n",

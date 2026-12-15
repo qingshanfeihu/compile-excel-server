@@ -694,7 +694,7 @@ def _file_frame(command: str, reply: dict[str, Any]) -> dict[str, Any] | None:
     """Accept a complete byte frame only. Terminal text is not a file digest."""
     import base64
     import hashlib
-    match = re.fullmatch(r'curl "file://(/[A-Za-z0-9_./-]{1,150}) --silent --show-error --max-filesize 4096"', command)
+    match = re.fullmatch(r'curl "file://(/[A-Za-z0-9_./-]{1,150})(?: --silent --show-error --max-filesize 4096)?"', command)
     if (not match or reply.get("command") != command or not reply.get("reached_device") or
             any(reply.get(k) for k in ("error", "truncated", "syntax_error", "authentication_failed"))):
         return None
@@ -740,6 +740,10 @@ def probe(cfg: GatewayConfig, command: str, build: str, device_index: int) -> di
                 if (reply.get("command") == command and isinstance(checksum, str) and
                         re.fullmatch("[0-9a-f]{64}", checksum)):
                     result["response_sha256"] = checksum
+                    lines = reply.get("response_lines")
+                    if (isinstance(lines, list) and 0 < len(lines) <= 32 and
+                            all(isinstance(x, str) and re.fullmatch("[0-9a-f]{64}", x) for x in lines)):
+                        result["response_lines"] = lines
                 observation = _file_frame(command, reply)
                 if observation:
                     result["file_observation"] = observation

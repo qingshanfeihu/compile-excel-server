@@ -176,7 +176,7 @@ def _erase_forms(drawn):
     return tuple(forms)
 
 
-def read_until_prompt(chan, prompt, timeout, quiet=None, raw=None, raw_bytes=None):
+def read_until_prompt(chan, prompt, timeout, quiet=None, raw=None, raw_bytes=None, max_wire_bytes=None):
     """Read one frame, preserving wire bytes while interpreting pager controls."""
     quiet = QUIET_S if quiet is None else quiet
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
@@ -187,14 +187,19 @@ def read_until_prompt(chan, prompt, timeout, quiet=None, raw=None, raw_bytes=Non
     awaiting_page = False
     buf = ""
     end = time.monotonic() + timeout
+    received = 0
     seen_at = None
     eof = False
     while time.monotonic() < end:
         if chan.recv_ready():
-            data = chan.recv(65535)
+            budget = 65535 if max_wire_bytes is None else min(65535, max_wire_bytes + 1 - received)
+            data = chan.recv(budget)
             if not data:
                 eof = True
                 break
+            received += len(data)
+            if max_wire_bytes is not None and received > max_wire_bytes:
+                return "", False
             if raw_bytes is not None:
                 raw_bytes.append(data)
             text = decoder.decode(data)
@@ -253,9 +258,8 @@ def _probe_wire_capture(chunks):
             "raw_output_base64": base64.b64encode(data).decode("ascii")}
 
 
-def _response_digest(command, frame, prompt, complete):
-    """Hash the entire response without its transport echo, blank framing and final prompt."""
-    import hashlib
+def _response_lines(command, frame, prompt, complete):
+    """Remove transport echo, blank framing and the already verified final prompt."""
     end = prompt.search(frame) if complete else None
     if not end or end.end() != len(frame):
         return None
@@ -269,7 +273,13 @@ def _response_digest(command, frame, prompt, complete):
     lines = lines[start:]
     if not lines or len(lines) > 32 or any("\ufffd" in s for s in lines):
         return None
-    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+    return lines
+
+
+def _response_digest(command, frame, prompt, complete):
+    import hashlib
+    lines = _response_lines(command, frame, prompt, complete)
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest() if lines else None
 
 
 def _no_page_accepted(reply, prompt):
@@ -328,7 +338,8 @@ def op_probe(req):
             notes.append("paging not switched off ('no page' was not accepted); "
                          "output is read page by page")
         chan.send(cmd + "\n")
-        out, complete = read_until_prompt(chan, prompt, COMMAND_WAIT_S, raw_bytes=wire_bytes)
+        limits = {"max_wire_bytes": 8192} if cmd.startswith('curl "file://') else {}
+        out, complete = read_until_prompt(chan, prompt, COMMAND_WAIT_S, raw_bytes=wire_bytes, **limits)
     except Exception as exc:
         result = {"error": "%s: %s" % (type(exc).__name__, exc), "reached_device": reached}
         if isinstance(exc, getattr(paramiko, "AuthenticationException", ())):
@@ -355,7 +366,10 @@ def op_probe(req):
     if cmd.startswith('curl "file://'):
         digest = _response_digest(cmd, out, prompt, complete)
         if digest:
+            import hashlib
             result["response_sha256"] = digest
+            result["response_lines"] = [hashlib.sha256(line.encode("utf-8")).hexdigest()
+                                        for line in _response_lines(cmd, out, prompt, complete)]
     if not complete:
         # 等不到设备提示符：输出可能不全，不能当完整回显用
         result["truncated"] = True
