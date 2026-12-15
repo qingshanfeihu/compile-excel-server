@@ -112,7 +112,7 @@ def _services(raw: Any) -> tuple[dict[str, Any], ...]:
     out = []
     for index, item in enumerate(raw):
         where = f"bed.services[{index}]"
-        unknown = set(item) - {"host", "ip", "proto", "port", "note"}
+        unknown = set(item) - {"host", "ip", "proto", "port", "note", "name", "file", "auth_ref"}
         if unknown:
             raise ConfigError(f"{where} 有未知字段：{', '.join(sorted(unknown))}")
         host = _safe(item.get("host"), f"{where}.host")
@@ -129,7 +129,28 @@ def _services(raw: Any) -> tuple[dict[str, Any], ...]:
         note = item.get("note", "")
         if not isinstance(note, str):
             raise ConfigError(f"{where}.note 必须是字符串")
-        out.append({"host": host, "ip": ip, "proto": proto, "port": port, "note": note})
+        service = {"host": host, "ip": ip, "proto": proto, "port": port, "note": note}
+        if "name" in item:
+            name = _safe(item["name"], f"{where}.name")
+            if not re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", name) or any(s.get("name") == name for s in out):
+                raise ConfigError(f"{where}.name 必须是唯一的服务名")
+            service["name"] = name
+        if "auth_ref" in item:
+            if ("name" not in service or proto != "https" or
+                    not re.fullmatch(r"vault:[a-zA-Z0-9_.-]{1,100}", str(item["auth_ref"]))):
+                raise ConfigError(f"{where}.auth_ref 只接受已命名 HTTPS 服务的本地凭据引用")
+            service["auth_ref"] = item["auth_ref"]
+        if "file" in item:
+            file = item["file"]
+            if ("name" not in service or proto not in ("http", "https") or not isinstance(file, dict)
+                    or set(file) != {"path", "bytes", "sha256"} or not isinstance(file["path"], str)
+                    or not re.fullmatch(r"/[A-Za-z0-9_./~-]{1,511}", file["path"])
+                    or ".." in file["path"].split("/") or file["path"].startswith("//")
+                    or type(file["bytes"]) is not int or not 0 <= file["bytes"] <= 2**53 - 1
+                    or not re.fullmatch("[a-f0-9]{64}", str(file["sha256"]))):
+                raise ConfigError(f"{where}.file 需要已命名的 HTTP 服务、文件路径、字节数和 SHA-256")
+            service["file"] = dict(file)
+        out.append(service)
     return tuple(out)
 
 

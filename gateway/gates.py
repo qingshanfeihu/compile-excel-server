@@ -180,6 +180,10 @@ def _cached_values(data: bytes, where: list[tuple[str, str]]) -> list[tuple[str,
         wb.close()
 
 
+# Installed by the cell component only after its own source and interface checks.
+verify_execution_requirements = None
+
+
 def freeze(data: bytes) -> FrozenCase:
     if not isinstance(data, (bytes, bytearray)) or not data:
         raise GateError(["workbook is empty"])
@@ -214,7 +218,11 @@ def freeze(data: bytes) -> FrozenCase:
                 raise GateError([f"sheet {ws.title!r} exceeds {MAX_ROWS} rows or "
                                  f"{MAX_COLUMNS} columns"])
         try:
-            ws, _ = resolve_execution_sheet(wb, allow_legacy=False)
+            ws, layout = resolve_execution_sheet(wb, allow_legacy=False)
+            if ws["B1"].value == "ist.excel.runtime@2" or "执行要求" in wb.sheetnames or ws["H1"].value:
+                if not callable(verify_execution_requirements):
+                    raise GateError(["当前执行器没有认证工作簿的运行协议"])
+                verify_execution_requirements(wb, ws, layout.header_row)
         except Exception as exc:  # noqa: BLE001
             raise GateError([f"execution sheet does not satisfy the Excel contract: {exc}"]) \
                 from None
@@ -252,7 +260,7 @@ def freeze(data: bytes) -> FrozenCase:
                 devices.setdefault(device, f"{ws.title}!E{row_no}")
             method = str(row[5] or "").strip() if len(row) > 5 else ""
             raw = row[6] if len(row) > 6 else None
-            if not device.startswith("APV") or raw is None or not str(raw).strip():
+            if (not device.startswith("APV") and device_index(device) is None) or raw is None or not str(raw).strip():
                 continue
             where, text = f"{ws.title}!G{row_no}", str(raw)
             arguments = framework_arguments(text, method)

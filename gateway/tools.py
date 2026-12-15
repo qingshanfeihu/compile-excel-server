@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import console, framework, gates
+from .requirements import read_service
 from .audit_chain import AuditChain
 from .auth import Caller, StaticSecretAuth  # noqa: F401 — Caller 在这里再导出，service 与测试从这里取
 from .config import GatewayConfig
@@ -98,6 +99,8 @@ TOOL_SPECS: list[dict[str, Any]] = [
                     "is refused; without it the result says build_checked=false. "
                     "Read-only; needs your lease.",
      "input_schema": _schema({**LEASE_PROPS,
+                              "services": {"type": "array", "uniqueItems": True, "maxItems": 128,
+                                           "items": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$"}},
                               "device_build": {"type": "string", "description": "Build the "
                                                "cases were compiled for; must equal this bed's."}},
                              ["lease_id", "token"])},
@@ -200,7 +203,8 @@ TOOL_SPECS: list[dict[str, Any]] = [
 
 
 class Gateway:
-    def __init__(self, cfg: GatewayConfig, auth: StaticSecretAuth | None = None):
+    def __init__(self, cfg: GatewayConfig, auth: StaticSecretAuth | None = None, *, service_authorization=None):
+        self._service_authorization = service_authorization
         self.cfg = cfg
         self.state = StateStore(cfg.state_dir, cfg.lease_ttl_s)
         self.auth = auth or StaticSecretAuth.from_config(cfg)
@@ -535,6 +539,11 @@ class Gateway:
     def env_prepare(self, caller: Caller, args: dict[str, Any]) -> dict[str, Any]:
         # 客户端按哪个构建编的用例：与设备自述的构建不符就不 ready（老客户端不带，照查但注明没核对）。床上装的构建
         # 以设备自述为准（build_install 之后就变了）；配置的 hub.build 只定框架登录设备用哪一段凭据。
+        resources = args.get("services", [])
+        if (not isinstance(resources, list) or len(resources) > 128 or
+                not all(isinstance(v, str) and re.fullmatch("[a-z][a-z0-9_.-]{0,63}", v) for v in resources)
+                or len(set(resources)) != len(resources)):
+            raise ToolError("services must be a list of distinct registered names")
         wanted = args.get("device_build")
         build_checked = wanted not in (None, "")
         if build_checked and not mysql_safe_build(str(wanted)):
@@ -580,6 +589,8 @@ class Gateway:
             add("credential_literals", False, str(exc))
         probe_spec = (grammar.get("bed_probes") or {}).get("build") or {}
         reported = None
+        builds = []
+        self._observed_builds.pop(lease["lease_id"], None)
         if ips and probe_spec.get("cmd") and probe_spec.get("extract"):
             self._set_stage('bed_busy')
             with self.state.bed_lock() as locked:
@@ -587,27 +598,37 @@ class Gateway:
                     add("device_build", False, "bed busy (a run is in progress)")
                 else:
                     self._set_stage("probe")
-                    out = framework.probe(cfg, str(probe_spec["cmd"]), cfg.build, 0)
-                    self._progress.reached |= bool(out.get("reached_device"))
-                    match = re.search(str(probe_spec["extract"]), out.get("output") or "")
-                    if match is None:
-                        add("device_build", False, out.get("error") or "build not found in output")
-                    else:
-                        reported = mysql_safe_build(match.group(1).strip())
-                        family = framework.credential_sections(parser, reported) == \
-                            framework.credential_sections(parser, cfg.build)
-                        asked = not build_checked or mysql_safe_build(str(wanted)) == reported
-                        add("device_build", family and asked,
-                            f"device reports {reported}"
-                            + ("" if family else f", which the framework logs into with other credentials than the "
-                               f"gateway's {cfg.build}")
+                    for index in range(len(ips)):
+                        out = framework.probe(cfg, str(probe_spec["cmd"]), cfg.build, index)
+                        self._progress.reached |= bool(out.get("reached_device"))
+                        match = re.search(str(probe_spec["extract"]), out.get("output") or "")
+                        observed = mysql_safe_build(match.group(1).strip()) if match else None
+                        builds.append({"device_index": index, "build": observed})
+                        if not observed:
+                            add("device_build", False, out.get("error") or "build not found in output")
+                            break
+                        family = framework.credential_sections(parser, observed) == framework.credential_sections(parser, cfg.build)
+                        asked = not build_checked or mysql_safe_build(str(wanted)) == observed
+                        add("device_build", family and asked and observed == builds[0]["build"],
+                            f"device {index} reports {observed}"
+                            + ("" if family else f", which the framework logs into with other credentials than the gateway's {cfg.build}")
                             + ("" if asked else f", not the client's {mysql_safe_build(str(wanted))}"))
-                        if family:
-                            # The runner names its result table after the build the devices run.
+                    if len(builds) == len(ips) and all(b["build"] == builds[0]["build"] for b in builds):
+                        reported = builds[0]["build"]
+                        if reported and all(c["ok"] for c in checks):
                             self._observed_builds[lease["lease_id"]] = reported
         else:
             add("device_build", False, "no bed_probes.build in the bundle grammar")
-        out = {"ready": all(c["ok"] for c in checks), "checks": checks,
+        registered = {s["name"]: s for s in cfg.bed_services if "name" in s}
+        readings = []
+        for name in resources:
+            service = registered.get(name)
+            reading = (read_service(service, self._service_authorization) if service else
+                       {"name": name, "registered": False, "ok": False})
+            readings.append(reading)
+            add("service", reading["ok"] is True, name)
+        out = {"ready": all(c["ok"] for c in checks), "checks": checks, "device_builds": builds,
+               **({"services": readings} if resources else {}),
                "build_checked": build_checked, "device_count": len(ips),
                **({"device_build": reported} if reported else {}),
                "stage":self._progress.stage,"reached_device":self._progress.reached}
@@ -817,7 +838,7 @@ class Gateway:
         self._lease(caller, args)
         cache = self.cfg.state_dir / "bed_topology.json"
         # 常驻服务清单来自网关配置，不进探测缓存：改了配置下一次调用就看得到
-        services = {"services": [dict(item) for item in self.cfg.bed_services]}
+        services = {"services": [{k:v for k,v in item.items() if k != "auth_ref"} for item in self.cfg.bed_services]}
         if not args.get("refresh"):
             try:
                 return {**json.loads(cache.read_text(encoding="utf-8")), **services}
