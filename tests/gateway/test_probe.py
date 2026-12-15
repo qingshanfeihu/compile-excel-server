@@ -52,6 +52,19 @@ def test_device_authentication_refusal_blocks_further_contacts_in_the_running_ga
     assert calls == ["probe"]
 
 
+@pytest.mark.parametrize("fault", [{"truncated": True}, {"syntax_error": True},
+                                   {"error": "synthetic"}, {"reached_device": False}])
+def test_incomplete_build_read_cannot_bind_a_runner_build(fake_env, monkeypatch, fault):
+    gw = fake_env["gateway"]
+    lease = _lease(gw)
+    monkeypatch.setattr(framework, "device_reachable", lambda _: True)
+    monkeypatch.setattr(framework, "probe", lambda *_: {
+        "output": "Software Version : OTHER_BUILD_9\n", "reached_device": True, **fault})
+    answer = gw.call(ALICE, "env_prepare", lease)
+    assert not answer["ready"] and not answer.get("device_build")
+    assert gw._runner_build(lease) == gw.cfg.build
+
+
 def test_agent_marks_an_authentication_refusal_by_exception_type(monkeypatch):
     class Refused(Exception):
         pass

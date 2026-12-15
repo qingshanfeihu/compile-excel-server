@@ -277,6 +277,16 @@ def test_agent_results_keep_only_rows_of_this_run(fake_env):
     assert out == {"results": {"202609240000000051": "FAIL"}, "ignored_rows": 1}
 
 
+@pytest.mark.parametrize("second", ["PASS", "FAIL"])
+def test_ambiguous_results_of_the_same_task_never_select_the_last_row(fake_env, second):
+    cid = "202609240000000051"
+    rows = [_row(cid, "PASS", "run-this"), _row(cid, second, "run-this")]
+    (fake_env["apv"] / "fake_results.json").write_text(json.dumps(rows), encoding="utf-8")
+    out = framework.query_results(fake_env["gateway"].cfg, BUILD, [cid], run_dir="run-this",
+                                  report_path="report/run-this/sdns/ist_staging_sdns")
+    assert out["ambiguous_count"] == 1 and out["results"] == {} and "error" in out
+
+
 def test_results_come_from_this_run_not_other_beds_or_rounds(fake_env, tmp_path):
     """别的床与上一轮在同一张构建表里留下的 PASS 不能顶替本次的判定。"""
     gw, apv = fake_env["gateway"], fake_env["apv"]

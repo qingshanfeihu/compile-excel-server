@@ -101,14 +101,32 @@ def collect(cfg: GatewayConfig, *, hosts: Callable[[dict[str, str]], dict[str, A
         else:
             unreachable_apv.append(ip)
 
+    live = apv_overlay(gen, conf, show_ip)
     topology = gen.build_topology(conf=conf, jumphost_addresses=addresses, domains=domains,
                                   host_addresses=host_addresses,
-                                  overlay=apv_overlay(gen, conf, show_ip), previous=None)
+                                  overlay=live, previous=None)
     gen.assign_domain_members(domains, topology["devices"])
     for record, domain in zip(topology["_l2_domains"], domains, strict=True):
         record["members"] = list(domain.members)
+    # The shared generator treats every overlay as historical. Only this gateway knows
+    # which complete, address-bound CLI readings produced the exact entries it kept.
+    verified: set[str] = set()
+    probes = []
+    for index, ip in enumerate(conf.device_ips):
+        name = conf.device_names[index] if index < len(conf.device_names) else f"APV{index}"
+        readings = [d for d in live["devices"] if d["name"] == name]
+        entries = [d for d in topology["devices"] if d["name"] == name]
+        bound = (len(readings) == 1 and conf.device_ips.count(ip) == 1
+                 and gen.entry_covers_management_ip(readings[0], ip))
+        matched = bound and entries == readings
+        probes.append({"device_index": index, "name": name, "output": bool(show_ip.get(index)),
+                       "interfaces": len(readings[0]["interfaces"]) if len(readings) == 1 else 0,
+                       "management_ip_matched": bound, "topology_matched": matched})
+        if matched:
+            verified.add(name)
     observation = {
-        "unprobed_devices": topology.pop("_unprobed_this_run", []),
+        "device_probes": probes,
+        "unprobed_devices": [name for name in topology.pop("_unprobed_this_run", []) if name not in verified],
         "host_key_mismatch_devices": sorted(gen.canonical_device_name(k)
                                             for k, v in probed.items()
                                             if v.get("error") == "host_key_mismatch"),

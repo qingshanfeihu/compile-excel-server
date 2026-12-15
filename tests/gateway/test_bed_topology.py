@@ -85,6 +85,7 @@ def test_collect_builds_the_bed_facts_the_authoring_gates_read(fake_env, monkeyp
     assert "203.0.113.206/24" in devices["routerA"]["ipv4"]
     assert not any(c.startswith("10.4.") for d in topo["devices"] for c in d.get("ipv4") or [])
     assert result["observation"]["unreachable_devices"] == ["192.0.2.71"]
+    assert result["observation"]["unprobed_devices"] == ["APV1"]
     assert topo["_bed"] == {"conf": cfg.conf_name, "build": cfg.build}
     assert len(result["sha256"]) == 64 and "APV0" in result["rag_md"]
 
@@ -95,6 +96,39 @@ def test_collect_builds_the_bed_facts_the_authoring_gates_read(fake_env, monkeyp
     assert dict(facts.listener_trigger_pairs()) == {"203.0.113.70": ["routera"]}, \
         "traffic to the VIP is triggered from the router on its segment"
     assert facts.is_reachable("203.0.113.70") and not facts.is_reachable("181.37.68.13")
+
+
+@pytest.mark.parametrize("second,expected", [
+    (SHOW_IP.replace(".70 ", ".71 "), []),
+    (SHOW_IP, ["APV1"]),
+    ("", ["APV1"]),
+    ('ip address "port1" 192.0.2.71 invalid', ["APV1"]),
+])
+def test_topology_uses_only_this_devices_complete_bound_reading(fake_env, monkeypatch, second, expected):
+    cfg = fake_env["gateway"].cfg
+    cfg.conf_path.write_text(CONF, encoding="utf-8")
+    monkeypatch.setattr(bed, "_local", lambda _: "")
+    result = bed.collect(cfg, hosts=lambda _: {"routera": HOSTS["routera"]},
+                         probe_show_ip=lambda i: [SHOW_IP, second][i], reachable=lambda _: True)
+    facts = result["observation"]
+    assert facts["unprobed_devices"] == expected + ["server231"]
+    assert [r["topology_matched"] for r in facts["device_probes"]] == [True, not expected]
+    assert [r["device_index"] for r in facts["device_probes"]] == [0, 1]
+
+
+@pytest.mark.parametrize("fault", [{"truncated": True}, {"syntax_error": True},
+                                   {"error": "synthetic"}, {"reached_device": False}])
+def test_incomplete_interface_read_does_not_count_as_probed(fake_env, monkeypatch, fault):
+    gw = fake_env["gateway"]
+    gw.cfg.conf_path.write_text(CONF, encoding="utf-8")
+    monkeypatch.setattr(bed, "_local", lambda _: "")
+    monkeypatch.setattr(framework, "bed_hosts", lambda *_: HOSTS)
+    monkeypatch.setattr(framework, "device_reachable", lambda _: True)
+    monkeypatch.setattr(framework, "probe", lambda *args: {
+        "reached_device": True, "output": SHOW_IP if args[-1] == 0 else SHOW_IP.replace(".70 ", ".71 "),
+        **(fault if args[-1] == 0 else {})})
+    result = gw.call(ALICE, "bed_topology", _lease(gw))
+    assert result["observation"]["unprobed_devices"] == ["APV0"]
 
 
 def test_agent_takes_exactly_one_literal_framework_credential(tmp_path):
@@ -129,6 +163,9 @@ def test_tool_needs_the_lease_and_serves_the_cache_until_refresh(fake_env, monke
     assert calls == [1], "second call is served from the gateway cache"
     gw.call(ALICE, "bed_topology", {**lease, "refresh": True})
     assert calls == [1, 1]
+    assert gw.call(ALICE, "lease_release", lease)["released"]
+    assert gw.call(ALICE, "bed_topology", _lease(gw))["ok"]
+    assert calls == [1, 1, 1]
 
 
 def test_agent_hosts_op_is_python38(tmp_path):

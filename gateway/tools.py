@@ -214,6 +214,7 @@ class Gateway:
         self._literals: tuple[float, frozenset[str]] | None = None
         # The build env_prepare saw the devices report, by lease: the runner's --build (its result table) follows it.
         self._observed_builds: dict[str, str] = {}
+        self._topology_lease: str | None = None
         self._device_login_blocked = False
         self.audit_path = cfg.state_dir / "audit.log"
         self._audit = AuditChain(self.audit_path)
@@ -615,7 +616,9 @@ class Gateway:
                     for index in range(len(ips)):
                         out = self._device_probe(str(probe_spec["cmd"]), index)
                         self._progress.reached |= bool(out.get("reached_device"))
-                        match = re.search(str(probe_spec["extract"]), out.get("output") or "")
+                        complete = not ("error" in out or out.get("syntax_error") or out.get("truncated")
+                                        or out.get("reached_device") is False)
+                        match = re.search(str(probe_spec["extract"]), out.get("output") or "") if complete else None
                         observed = mysql_safe_build(match.group(1).strip()) if match else None
                         builds.append({"device_index": index, "build": observed})
                         if not observed:
@@ -860,14 +863,14 @@ class Gateway:
     def bed_topology(self, caller: Caller, args: dict[str, Any]) -> dict[str, Any]:
         from . import bed
 
-        self._lease(caller, args)
+        lease = self._lease(caller, args)
         self._set_stage("probe")
         self._check_device_login()
         framework.device_section(framework.read_conf(self.cfg), self.cfg.build, self.cfg.device_section)
         cache = self.cfg.state_dir / "bed_topology.json"
         # 常驻服务清单来自网关配置，不进探测缓存：改了配置下一次调用就看得到
         services = {"services": [{k:v for k,v in item.items() if k != "auth_ref"} for item in self.cfg.bed_services]}
-        if not args.get("refresh"):
+        if not args.get("refresh") and self._topology_lease == lease["lease_id"]:
             try:
                 return {**json.loads(cache.read_text(encoding="utf-8")), **services}
             except (OSError, ValueError):
@@ -876,12 +879,16 @@ class Gateway:
             self._set_stage('probe')
             result = self._device_probe('show ip address', index)
             self._progress.reached |= bool(result.get('reached_device'))
+            if (result.get("reached_device") is not True or "error" in result
+                    or result.get("syntax_error") or result.get("truncated")):
+                return ""
             return result.get('output') or ''
         self._set_stage('bed_busy')
         with self.state.bed_lock() as locked:
             if not locked:
                 raise ToolError("bed busy: a run is in progress")
             self._set_stage('probe')
+            self._topology_lease = None
             try:
                 result = bed.collect(
                     self.cfg,
@@ -890,9 +897,10 @@ class Gateway:
                     reachable=framework.device_reachable)
             except framework.FrameworkError as exc:
                 raise ToolError(str(exc)) from None
-        tmp = cache.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, cache)
+            tmp = cache.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, cache)
+            self._topology_lease = lease["lease_id"]
         self.audit("bed_topology", subject=caller.subject, sha256=result["sha256"],
                           devices=len(result["topology"].get("devices") or []))
         return {**result, **services}
