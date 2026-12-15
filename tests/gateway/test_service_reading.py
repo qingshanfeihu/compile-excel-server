@@ -4,6 +4,7 @@ import base64
 from dataclasses import replace
 import json
 import socket
+import re
 from types import SimpleNamespace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
@@ -12,6 +13,8 @@ import pytest
 from gateway.config import _services, ConfigError
 from gateway.requirements import read_service
 from gateway.framework import _file_frame
+from gateway.agent.jumphost_agent import _response_digest
+from gateway.requirements import _recorded_rejection
 from test_gateway import ALICE, _lease
 
 
@@ -142,3 +145,27 @@ def test_ssh_transfers_bind_each_protocol_separately_and_require_an_exact_resour
         for missing in ("auth_ref","file"):
             with pytest.raises(ConfigError):
                 _services([{k:v for k,v in entry.items() if k!=missing}])
+
+
+def test_only_a_single_complete_registered_response_establishes_a_protocol_rejection():
+    command, text = "verified read", "Synthetic reader does not implement local transfer."
+    prompt=re.compile(r"(?:^|[\r\n])test-host#[ \t]*$")
+    frame=command+"\r\n"+text+"\r\ntest-host# "
+    digest=hashlib.sha256(text.encode()).hexdigest()
+    assert _response_digest(command,frame,prompt,True)==digest
+    for raw in (frame.replace(text, text+" "), frame.replace(text,text+"\n"+text),
+                frame.replace(text,"prefix "+text), frame.replace(text, text+"\nother"),
+                frame.replace(text,"\ufffd"), frame.replace("test-host#","wrong#")):
+        assert _response_digest(command,raw,prompt,True)!=digest
+    assert _response_digest(command,frame,prompt,False) is None
+    service={"proto":"file","file":{"sha256":"b"*64}}
+    result={"reached_device":True,"response_line_sha256":digest}
+    declaration={"response_sha256":digest,"source":"src:"+"c"*64,"applications":["file"]}
+    assert _recorded_rejection([declaration],service,result)==declaration
+    for invalid in ([],[declaration,declaration],None,[{**declaration,"applications":["other"]}],
+                    [{**declaration,"source":None}],[{**declaration,"applications":["file","file"]}]):
+        assert _recorded_rejection(invalid,service,result) is None
+    for patch in ({"truncated":True},{"syntax_error":True},{"reached_device":False},{"authentication_failed":True},
+                  {"error":"unknown"},{"response_line_sha256":"0"*64}):
+        assert _recorded_rejection([declaration],service,{**result,**patch}) is None
+    assert _recorded_rejection([declaration],{**service,"file":{"sha256":digest}},result) is None

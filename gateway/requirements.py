@@ -94,13 +94,35 @@ def _sample(service, result, cfg):
     return _measure(dict(result, authenticated=True), download.stdout, target)
 
 
+def _recorded_rejection(bindings, service, reply):
+    """A product profile may bind an entire response to an explicit protocol refusal."""
+    digest = reply.get("response_line_sha256")
+    if (not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest) or
+            digest == service['file']['sha256'] or not isinstance(bindings, list) or
+            reply.get("reached_device") is not True or any(reply.get(k) for k in
+                ("truncated", "syntax_error", "authentication_failed", "error"))):
+        return None
+    matches = [b for b in bindings if isinstance(b,dict) and b.get('response_sha256') == digest]
+    if len(matches) != 1:
+        return None
+    declaration = matches[0]
+    protocols, source = declaration.get("applications"), declaration.get("source")
+    if (not isinstance(protocols, list) or not 1 <= len(protocols) <= 32 or
+            any(not isinstance(p,str) or not re.fullmatch(r'[a-z][a-z0-9_.-]{0,63}',p) for p in protocols)
+            or len(set(protocols)) != len(protocols) or service["proto"] not in protocols or
+            not isinstance(source,str) or not re.fullmatch("src:[a-f0-9]{64}",source)):
+        return None
+    return {"response_sha256":digest,"source":source,"applications":protocols}
+
+
 def _device_file(service, result, cfg, probe):
     # A device-local artifact needs the device's own reader, never a directory on the jump host.
     from . import framework
     base = _approved_root(cfg)
     if base is None or probe is None:
         return result
-    permitted = json.loads((base / "fixture.json").read_bytes()).get("device_files", [])
+    profile = json.loads((base / "fixture.json").read_bytes())
+    permitted = profile.get("device_files", [])
     binding = {k: service[k] for k in ("device_index", "host", "ip", "file")}
     if binding not in permitted:
         return result
@@ -108,9 +130,12 @@ def _device_file(service, result, cfg, probe):
     ips = framework.device_ips(framework.read_conf(cfg))
     if device >= len(ips) or ips[device] != service["ip"]:
         return result
+    result = dict(result, source_device=service["host"], client_read=False, file_read=False)
     response = probe('curl "--version"', device)
     if response.get("error") or response.get("truncated") or not response.get("reached_device"):
         return result
+    result["client_read"] = True
+    result["client_syntax_error"] = response.get("syntax_error") is True
     lines = response.get("output","").splitlines()
     protocols = [m[1].split() for line in lines if (m := re.fullmatch(r"Protocols: ([a-z0-9]+(?: [a-z0-9]+)*) *", line.strip()))]
     if len(protocols) == 1 and any(re.fullmatch(r"curl [0-9]+\.[0-9]+(?:\.[0-9]+)? .*", l) for l in lines):
@@ -123,8 +148,13 @@ def _device_file(service, result, cfg, probe):
             any(part in ("", ".", "..") for part in target["path"][1:].split("/")) or target["bytes"] > 4096):
         return result
     reply = probe('curl "file://' + target["path"] + ' --silent --show-error --max-filesize 4096"', device)
+    result.update(file_read=reply.get('reached_device') is True, file_truncated=reply.get('truncated') is True,
+                  file_syntax_error=reply.get('syntax_error') is True)
     if (not reply.get("reached_device") or reply.get("truncated") or reply.get("error") or reply.get("syntax_error")):
         return result
+    denied = _recorded_rejection(profile.get("file_rejections"), service, reply)
+    if denied is not None:
+        return dict(result, available=False, ok=False, client_rejection=denied)
     # A terminal rendering is not a byte receipt. Keep it unknown if the adapter did not
     # independently observe the exact size and digest, or the file's absence.
     evidence = reply.get("file_observation")

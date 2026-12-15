@@ -736,6 +736,10 @@ def probe(cfg: GatewayConfig, command: str, build: str, device_index: int) -> di
             result.update({key: reply[key] for key in flag_fields if key in reply})
             if command.startswith('curl "file://'):
                 result.pop("output", None)
+                line_digest = reply.get("response_line_sha256")
+                if (reply.get("command") == command and isinstance(line_digest, str) and
+                        re.fullmatch("[0-9a-f]{64}", line_digest)):
+                    result["response_line_sha256"] = line_digest
                 observation = _file_frame(command, reply)
                 if observation:
                     result["file_observation"] = observation

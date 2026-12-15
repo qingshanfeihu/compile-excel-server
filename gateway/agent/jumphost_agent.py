@@ -253,6 +253,20 @@ def _probe_wire_capture(chunks):
             "raw_output_base64": base64.b64encode(data).decode("ascii")}
 
 
+def _response_digest(command, frame, prompt, complete):
+    """Return the digest of a single complete response, never the file or a substring."""
+    import hashlib
+    end = prompt.search(frame) if complete else None
+    if not end or end.end() != len(frame):
+        return None
+    lines = [line for line in frame[:end.start()].splitlines() if line.strip()]
+    if lines and lines[0].strip() == command:
+        lines = lines[1:]
+    if len(lines) != 1 or lines[0].strip() == command or "\ufffd" in lines[0]:
+        return None
+    return hashlib.sha256(lines[0].encode("utf-8")).hexdigest()
+
+
 def _no_page_accepted(reply, prompt):
     """An accepted `no page` is answered by its echo and a bare enable prompt ('#'), nothing else.
 
@@ -333,6 +347,10 @@ def op_probe(req):
         return result
     result = {"command": cmd, "output": "\n".join(lines), "reached_device": True}
     result.update(_probe_wire_capture(wire_bytes))
+    if cmd.startswith('curl "file://'):
+        digest = _response_digest(cmd, out, prompt, complete)
+        if digest:
+            result["response_line_sha256"] = digest
     if not complete:
         # 等不到设备提示符：输出可能不全，不能当完整回显用
         result["truncated"] = True
