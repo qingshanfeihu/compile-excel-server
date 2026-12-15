@@ -596,7 +596,8 @@ def install_read_timeouts(sessions: dict[str, str]) -> list[dict[str, Any]]:
                 continue
             events.append({
                 "seconds": float(match["seconds"]),
-                "reboot_confirmation": match["expected"] == "'Rebooting'" and match["command"] == "'YES'",
+                # The enable-mode transport records an empty cmd. The expected prompt identifies this wait.
+                "reboot_confirmation": match["expected"] == "'Rebooting'",
                 "version_read": match["command"] == "'show version'",
             })
     return events

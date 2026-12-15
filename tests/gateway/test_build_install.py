@@ -123,6 +123,7 @@ def test_install_reports_structured_read_deadlines_only_for_the_affected_case(fa
     case, other = submitted["case_ids"]
     (base / case / "device.txt").write_bytes(
         b"[IST_READ_UNTIL_TIMEOUT] expected='Rebooting' timeout=80 cmd='YES'\r\n"
+        b"[IST_READ_UNTIL_TIMEOUT] expected='Rebooting' timeout=60 cmd=''\r\n"
         b"[IST_READ_UNTIL_TIMEOUT] expected='synthetic' timeout=2.5 cmd='show version'\r\n"
         b"the word timeout or Rebooting in ordinary output is not a record\n"
         b"[IST_READ_UNTIL_TIMEOUT] expected='Rebooting' timeout=1 cmd='YES' extra\n"
@@ -131,6 +132,7 @@ def test_install_reports_structured_read_deadlines_only_for_the_affected_case(fa
     rows = {item["case_id"]: item for item in answer["cases"]}
     assert rows[case]["read_timeouts"] == [
         {"seconds": 80, "reboot_confirmation": True, "version_read": False},
+        {"seconds": 60, "reboot_confirmation": True, "version_read": False},
         {"seconds": 2.5, "reboot_confirmation": False, "version_read": True},
         {"seconds": 2, "reboot_confirmation": False, "version_read": False},
     ]
