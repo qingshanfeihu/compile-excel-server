@@ -291,6 +291,59 @@ def test_pinned_image_failure_cannot_launch_a_device_case(fake_env):
     assert not (fake_env["apv"] / "fake_results.json").exists()
 
 
+def test_recovery_is_bound_to_the_exact_mixed_bed_and_cannot_release_workbooks(fake_env, monkeypatch):
+    from gateway.tools import mysql_safe_build
+    folder = _upgrade_cases(fake_env["apv"])
+    goal = mysql_safe_build(IMAGE.rsplit(".", 1)[0])
+    scripts = [hashlib.sha256((folder / f"{case}.py").read_bytes()).hexdigest()
+               for case in ("999999990", "999999991")]
+    request = _request(attempt=2)
+    digest = hashlib.sha256(base64.b64decode(request)).hexdigest()
+    settings = ('[upgrade]\nimage_source = "http://192.0.2.50/builds/"\n'
+                f'[upgrade.image_sha256]\n"{IMAGE}" = "{"1" * 64}"\n'
+                f'[upgrade.recovery]\nimage="{IMAGE}"\nbuilds=["OLD", "{goal}"]\n'
+                f'scripts={json.dumps(scripts)}\nrequest_sha256="{digest}"\n')
+    path = fake_env["apv"] / "conf" / "bed.conf"
+    path.write_text(path.read_text().replace("[comm]", "[comm]\nmarks = exec%%first,second"))
+    gw = _with_upgrade(fake_env, settings, "[env]\nserver231 = 127.0.0.1, files\n")
+    monkeypatch.setattr(framework, "device_reachable", lambda ip: True)
+    observed = ["OLD", goal]
+    monkeypatch.setattr(framework, "probe", lambda cfg, cmd, build, idx: {
+        "output": f"Software Version : {observed[idx]}\n", "reached_device": True})
+    lease = _lease(gw)
+    assert not _install(gw, lease, request)["ok"]
+    first = gw.call(ALICE, "env_prepare", lease)
+    assert first["ready"] is False
+    assert first["recovery"] == {"ready": True, "pending": [0], "target": goal, "request_sha256": digest}
+    assert not _install(gw, lease, _request(attempt=3))["ok"]
+    assert not _install(gw, lease, _request())["ok"]
+    assert not gw.call(ALICE, "case_submit", lease)["ok"]
+    assert not gw.call(ALICE, "env_prepare", {**lease, "services": ["missing"]})["recovery"]["ready"]
+    assert not _install(gw, lease, request)["ok"]
+    observed.reverse()
+    assert not gw.call(ALICE, "env_prepare", lease)["recovery"]["ready"]
+    observed.reverse()
+    assert gw.call(ALICE, "env_prepare", lease)["recovery"]["ready"]
+    assert gw.call(ALICE, "lease_release", lease)["released"]
+    lease = _lease(gw)
+    assert not _install(gw, lease, request)["ok"]
+    assert gw.call(ALICE, "env_prepare", lease)["recovery"]["ready"]
+    source = folder / "999999990.py"
+    original = source.read_bytes()
+    source.write_bytes(original + b"\n")
+    assert not _install(gw, lease, request)["ok"]
+    assert not gw.call(ALICE, "env_prepare", lease)["recovery"]["ready"]
+    source.write_bytes(original)
+    assert gw.call(ALICE, "env_prepare", lease)["recovery"]["ready"]
+    launches = []
+    monkeypatch.setattr(framework, "launch_install", lambda *args: launches.append(args[4]))
+    assert _install(gw, lease, request)["ok"]
+    assert not _install(gw, lease, request)["ok"]
+    assert not gw.call(ALICE, "env_prepare", lease)["recovery"]["ready"]
+    assert not _install(gw, lease, request)["ok"]
+    assert launches == [goal]
+
+
 def test_pinned_image_is_read_back_and_never_replaces_an_existing_file(tmp_path):
     class Files:
         lstat = staticmethod(os.lstat)

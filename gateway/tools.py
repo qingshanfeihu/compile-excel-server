@@ -220,6 +220,7 @@ class Gateway:
         # The build env_prepare saw the devices report, by lease: the runner's --build (its result table) follows it.
         self._observed_builds: dict[str, str] = {}
         self._topology_lease: str | None = None
+        self._recovery_lease: str | None = None
         self._device_login_blocked = False
         self.audit_path = cfg.state_dir / "audit.log"
         self._audit = AuditChain(self.audit_path)
@@ -531,6 +532,8 @@ class Gateway:
 
     def lease_release(self, caller: Caller, args: dict[str, Any]) -> dict[str, Any]:
         self.state.release(caller.subject, str(args.get("lease_id") or ""), args.get("token"))
+        if args.get("lease_id") == self._recovery_lease:
+            self._recovery_lease = None
         self._observed_builds.pop(str(args.get("lease_id") or ""), None)
         self.audit("lease_released", subject=caller.subject, lease_id=args.get("lease_id"))
         return {"released": True}
@@ -570,6 +573,7 @@ class Gateway:
         if build_checked and not mysql_safe_build(str(wanted)):
             raise ToolError(f"device_build {str(wanted)!r} is not a build name")
         lease = self._lease(caller, args)
+        self._recovery_lease = None
         self._set_stage('precheck')
         checks: list[dict[str, Any]] = []
 
@@ -611,6 +615,7 @@ class Gateway:
         probe_spec = (grammar.get("bed_probes") or {}).get("build") or {}
         reported = None
         builds = []
+        login_bindings: list[bool] = []
         self._observed_builds.pop(lease["lease_id"], None)
         if ips and probe_spec.get("cmd") and probe_spec.get("extract"):
             self._set_stage('bed_busy')
@@ -625,12 +630,16 @@ class Gateway:
                         complete = not ("error" in out or out.get("syntax_error") or out.get("truncated")
                                         or out.get("reached_device") is False)
                         match = re.search(str(probe_spec["extract"]), out.get("output") or "") if complete else None
+                        if cfg.recovery and match and (out.get("reached_device") is not True or
+                                re.compile(str(probe_spec["extract"])).search(out["output"], match.end())):
+                            match = None
                         observed = mysql_safe_build(match.group(1).strip()) if match else None
                         builds.append({"device_index": index, "build": observed})
                         if not observed:
                             add("device_build", False, out.get("error") or "build not found in output")
                             break
                         family = framework.credential_sections(parser, observed) == [framework.device_section(parser, cfg.build, cfg.device_section)]
+                        login_bindings.append(family)
                         asked = not build_checked or mysql_safe_build(str(wanted)) == observed
                         add("device_build", family and asked and observed == builds[0]["build"],
                             f"device {index} reports {observed}"
@@ -658,11 +667,31 @@ class Gateway:
         # conf 读不到就没有 conf 字段：空数组会冒充“读到了、零台设备”
         if conf is not None:
             out["conf"] = conf
+        if cfg.recovery:
+            # A partial installation can never qualify a bed for normal work. Check the
+            # separately pinned request and every observed position, including unchanged ones.
+            goal = mysql_safe_build(cfg.recovery.image.rsplit(".", 1)[0])
+            actual = tuple(row["build"] for row in builds)
+            pending = [i for i, build in enumerate(actual) if build is not None and build != goal]
+            bound = (not build_checked and len(ips) == len(actual) == len(login_bindings)
+                     and all(login_bindings) and actual == cfg.recovery.builds
+                     and goal in actual and bool(pending)
+                     and not self.state.has_task_digest(INSTALL_MODULE, cfg.recovery.request_sha256)
+                     and all(c["ok"] for c in checks if c["check"] != "device_build"))
+            if bound:
+                _, inventory = framework.upgrade_inventory(cfg)
+                bound = all(c["ok"] for c in inventory)
+            out["recovery"] = {"ready": bound, "pending": pending, "target": goal,
+                               "request_sha256": cfg.recovery.request_sha256}
+            if bound:
+                self._recovery_lease = lease["lease_id"]
         return out
 
     # ── 上机 ──────────────────────────────────────────────
     def case_submit(self, caller: Caller, args: dict[str, Any]) -> dict[str, Any]:
         self._check_device_login()
+        if self.cfg.recovery:
+            raise ToolError("this gateway only accepts the registered installation recovery")
         try:
             data = base64.b64decode(str(args.get("xlsx_b64") or ""), validate=True)
         except (binascii.Error, ValueError):
@@ -735,6 +764,10 @@ class Gateway:
         digest = hashlib.sha256(data).hexdigest()
         lease = self._lease(caller, args)
         self._set_stage("precheck")
+        recovery = self.cfg.recovery
+        if recovery and (attempt is None or attempt < 2 or image != recovery.image
+                         or digest != recovery.request_sha256 or lease["lease_id"] != self._recovery_lease):
+            raise ToolError("installation recovery does not match the request and current lease observations")
         cases, checks = framework.upgrade_inventory(self.cfg)
         problems = [check["error"] for check in checks if not check["ok"]]
         if problems:
@@ -747,12 +780,16 @@ class Gateway:
         try:
             self._check_device_login()
             lease = self._lease(caller, args)
+            if recovery:
+                if self._recovery_lease != lease["lease_id"] or self.state.has_task_digest(INSTALL_MODULE, digest):
+                    raise ToolError("installation recovery observations are no longer current")
+                self._recovery_lease = None
             self._set_stage("staging")
             task_id = f"cex_{random_secrets.token_hex(16)}"
             staged = framework.stage_install(self.cfg, task_id, data, digest, cases)
             deliver_epoch = time.time()
             case_ids = [case for case, _ in cases]
-            runner_build = self._runner_build(lease)
+            runner_build = mysql_safe_build(recovery.image.rsplit(".", 1)[0]) if recovery else self._runner_build(lease)
             self.state.record_task(
                 task_id=task_id, lease_id=lease["lease_id"], token=lease["token"],
                 holder=caller.subject, module=INSTALL_MODULE, autoid=case_ids[0], build=runner_build,

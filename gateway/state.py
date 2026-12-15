@@ -496,6 +496,11 @@ class StateStore:
         if request_id:
             self.update_request(request_id, state='starting', task_id=fields['task_id'], task_snapshot=snapshot)
 
+    def has_task_digest(self, module: str, digest: str) -> bool:
+        with self._conn() as conn:
+            return conn.execute("SELECT 1 FROM tasks WHERE module=? AND xlsx_sha256=? LIMIT 1",
+                                (module, digest)).fetchone() is not None
+
     def managed_execution(self, task_id: str):
         """Resolve only through the immutable task. Neither a result nor a directory supplies its own binding."""
         with self._conn() as conn:

@@ -287,6 +287,11 @@ def upgrade_inventory(cfg: GatewayConfig) -> tuple[list[tuple[str, Path]], list[
         cases = []
     else:
         record("upgrade_files", True, "")
+    if cfg.recovery:
+        import hashlib
+        actual = tuple(hashlib.sha256(path.read_bytes()).hexdigest() for _, path in cases)
+        record("recovery_scripts", len(names) == count and actual == cfg.recovery.scripts,
+               "recovery requires named devices and matching scripts in device order")
     return cases, checks
 
 
@@ -312,6 +317,8 @@ def stage_install(cfg: GatewayConfig, task_id: str, data: bytes, expected_sha256
     stg = install_dir(cfg, task_id)
     stg.mkdir(parents=True, exist_ok=True)
     copied = [(stg / INSTALL_REQUEST, data)] + [(stg / source.name, source.read_bytes()) for _, source in cases]
+    if cfg.recovery and tuple(hashlib.sha256(content).hexdigest() for _, content in copied[1:]) != cfg.recovery.scripts:
+        raise FrameworkError("the recovery scripts changed after the inventory check")
     for target, content in copied:
         tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
         with open(tmp, "wb") as stream:
