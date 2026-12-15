@@ -141,6 +141,35 @@ def test_every_conf_device_needs_a_declared_upgrade_case(fake_env):
     assert refused["stage"] == "precheck" and refused["reached_device"] is False
 
 
+def test_upgrade_check_and_submission_require_the_same_device_mapping(fake_env, capsys):
+    from gateway.cexg import main
+
+    gw = fake_env["gateway"]
+    lease = _lease(gw)
+    path = fake_env["apv"] / "conf" / "bed.conf"
+    original = path.read_text(encoding="utf-8")
+    check = ["check", "--upgrade", "--config", str(fake_env["config"])]
+    capsys.readouterr()
+    path.write_text(original.replace("[comm]", "[comm]\nmarks = role%%one"), encoding="utf-8")
+    assert main(check) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert {c["check"] for c in result["checks"] if not c["ok"]} == {"device_names", "upgrade_files"}
+    _upgrade_cases(fake_env["apv"])
+    for names in ("one", "one,one", "one,,two"):
+        path.write_text(original.replace("[comm]", f"[comm]\nmarks = role%%{names}"), encoding="utf-8")
+        assert main(check) == 2
+        result = json.loads(capsys.readouterr().out)
+        assert [c["check"] for c in result["checks"] if not c["ok"]] == ["device_names"]
+        refused = _install(gw, lease, _request())
+        assert not refused["ok"] and refused["stage"] == "precheck"
+        assert refused["reached_device"] is False
+    path.write_text(original.replace("[comm]", "[comm]\nmarks = role%%one,two"), encoding="utf-8")
+    assert main(check) == 0
+    assert json.loads(capsys.readouterr().out)["case_count"] == 2
+    assert not list(gw.cfg.staging_parent.glob(f"cex_*/{framework.INSTALL_DIR}"))
+    assert not gw.state.bed_busy()
+
+
 def test_a_repeated_install_request_is_never_launched_twice(fake_env):
     gw = fake_env["gateway"]
     _upgrade_cases(fake_env["apv"])

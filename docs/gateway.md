@@ -63,6 +63,8 @@ cexg sample-config > ~/.config/cexg/gateway.toml
 
 ### 第三步：自检并启动
 
+打算让 Hub 派发装构建作业时，用 `cexg check --upgrade --config gateway.toml` 单独检查升级条件。此检查只读本机文件，退出码 0 表示设备地址、已声明的设备名称、按设备排列的升级用例和脚本路径通过核对。旧配置没有声明 marks 时仍按地址顺序读取。工具不读取设备当前构建，不证明镜像可用或升级成功。普通自检仍可独立用于没有升级能力的网关。
+
 ```bash
 cexg check --config ~/.config/cexg/gateway.toml     # 检查配置与框架，不碰设备
 cexg serve --config ~/.config/cexg/gateway.toml     # 前台运行

@@ -707,7 +707,10 @@ class Gateway:
         digest = hashlib.sha256(data).hexdigest()
         lease = self._lease(caller, args)
         self._set_stage("precheck")
-        cases = framework.upgrade_case_files(self.cfg, len(framework.device_ips(framework.read_conf(self.cfg))))
+        cases, checks = framework.upgrade_inventory(self.cfg)
+        problems = [check["error"] for check in checks if not check["ok"]]
+        if problems:
+            raise framework.FrameworkError("; ".join(problems))
         stage = framework.stage_request(self.cfg, image)
         self._set_stage("bed_busy")
         fd = self.state.try_bed_lock()

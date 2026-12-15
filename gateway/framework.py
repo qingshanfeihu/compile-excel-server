@@ -248,6 +248,37 @@ def install_dir(cfg: GatewayConfig, task_id: str) -> Path:
     return cfg.staging_parent / safe(task_id, "task_id") / INSTALL_DIR
 
 
+def upgrade_inventory(cfg: GatewayConfig) -> tuple[list[tuple[str, Path]], list[dict[str, Any]]]:
+    """Check the actual positional mapping without opening sessions, staging a task or calling a device."""
+    conf = read_conf(cfg)
+    addresses = device_ips(conf)
+    names = device_names(conf)
+    count = len(addresses)
+    selected = cfg.upgrade_cases[:count]
+    checks: list[dict[str, Any]] = []
+
+    def record(name: str, ok: bool, detail: str) -> None:
+        checks.append({"check": name, "ok": ok, **({} if ok else {"error": detail})})
+
+    raw = conf.get("comm", "ssh_ips", fallback="")
+    record("device_addresses", count > 0 and len(raw.split(",")) == count == len(set(addresses)),
+           "upgrade needs a distinct, nonempty address for each device")
+    if conf.has_option("comm", "marks"):
+        tail = conf.get("comm", "marks").split("%%", 1)[-1]
+        record("device_names", len(tail.split(",")) == len(names) == count == len(set(names)),
+               f"the conf has {count} address(es) and {len(names)} device name(s); marks must name each device once, in order")
+    record("upgrade_cases", len(selected) == count == len(set(selected)),
+           f"the conf lists {count} device(s); declare a distinct upgrade case for each device")
+    try:
+        cases = upgrade_case_files(cfg, count)
+    except FrameworkError as exc:
+        record("upgrade_files", False, str(exc))
+        cases = []
+    else:
+        record("upgrade_files", True, "")
+    return cases, checks
+
+
 def upgrade_case_files(cfg: GatewayConfig, count: int) -> list[tuple[str, Path]]:
     """The framework's upgrade case of each of the first `count` conf devices, as declared in the gateway config."""
     if count < 1 or count > len(cfg.upgrade_cases):

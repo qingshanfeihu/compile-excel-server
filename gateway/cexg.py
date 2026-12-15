@@ -31,7 +31,7 @@ from gateway.state import JournalError  # noqa: E402
 SAMPLE = Path(gateway.__file__).resolve().parent / "gateway.example.toml"
 
 
-def cmd_check(config: Path) -> int:
+def cmd_check(config: Path, *, upgrade: bool = False) -> int:
     from gateway import framework
     from gateway.tools import Gateway
 
@@ -40,6 +40,16 @@ def cmd_check(config: Path) -> int:
     except ConfigError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         return 2
+    if upgrade:
+        try:
+            cases, checks = framework.upgrade_inventory(cfg)
+        except framework.FrameworkError as exc:
+            checks = [{"check": "conf", "ok": False, "error": str(exc)}]
+            cases = []
+        ok = all(check["ok"] for check in checks)
+        print(json.dumps({"ok": ok, "checks": checks, "case_count": len(cases)}, ensure_ascii=False))
+        return 0 if ok else 2
+
     from gateway.auth import check_secret_file
 
     try:
@@ -160,6 +170,8 @@ def main(argv: list[str] | None = None) -> int:
     for name in ("serve", "check", "audit-verify", "gc", "journal-reset", "journal-gc"):
         p = sub.add_parser(name)
         p.add_argument("--config", required=True)
+        if name == "check":
+            p.add_argument("--upgrade", action="store_true", help="只核对升级设备、用例和脚本文件，不连接设备")
         if name == "journal-reset":
             p.add_argument("--reason", required=True)
         if name == 'journal-gc':
@@ -185,7 +197,7 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_audit_verify(config)
     if args.command == "gc":
         return cmd_gc(config, args.days, args.apply)
-    return cmd_serve(config) if args.command == "serve" else cmd_check(config)
+    return cmd_serve(config) if args.command == "serve" else cmd_check(config, upgrade=args.upgrade)
 
 
 if __name__ == "__main__":
