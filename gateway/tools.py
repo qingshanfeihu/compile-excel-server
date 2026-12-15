@@ -92,7 +92,8 @@ TOOL_SPECS: list[dict[str, Any]] = [
      "description": "Who holds the bed lease and whether a run is in progress.",
      "input_schema": _schema({}, [])},
     {"name": "env_prepare", "scope": "jumphost:run", "read_only": True,
-     "description": "Check the bed before running cases: framework files present, framework conf "
+     "description": "With services_only, read only the named registered services under the lease. This does not check job readiness. "
+                    "Check the bed before running cases: framework files present, framework conf "
                     "readable, devices reachable, the device's own build matches the gateway's "
                     "bundle build, destructive-command rules and credential literals available. "
                     "device_count is how many devices the framework conf lists (APV_0 .. "
@@ -103,6 +104,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
                     "is refused; without it the result says build_checked=false. "
                     "Read-only; needs your lease.",
      "input_schema": _schema({**LEASE_PROPS,
+                              "services_only": {"type": "boolean"},
                               "services": {"type": "array", "uniqueItems": True, "maxItems": 128,
                                            "items": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$"}},
                               "device_build": {"type": "string", "description": "Build the "
@@ -222,6 +224,7 @@ class Gateway:
         self._topology_lease: str | None = None
         self._recovery_lease: str | None = None
         self._device_login_blocked = False
+        self._blocked_service_auth: set[str] = set()
         self.audit_path = cfg.state_dir / "audit.log"
         self._audit = AuditChain(self.audit_path)
         self._audit_delivery_lock = threading.Lock()
@@ -560,6 +563,23 @@ class Gateway:
             self._check_device_login()
         return reply
 
+    def _read_services(self, names):
+        registered = {s["name"]: s for s in self.cfg.bed_services if "name" in s}
+        result = []
+        for name in names:
+            service = registered.get(name)
+            if service is None:
+                result.append({"name": name, "registered": False, "ok": False})
+            elif service.get("auth_ref") in self._blocked_service_auth:
+                result.append({"name": name, "available": None, "ok": None})
+            else:
+                reading = read_service(service, self._service_authorization, cfg=self.cfg,
+                                       device_probe=self._device_probe)
+                if reading.get("authenticated") is False and "auth_ref" in service:
+                    self._blocked_service_auth.add(service["auth_ref"])
+                result.append(reading)
+        return result
+
     def env_prepare(self, caller: Caller, args: dict[str, Any]) -> dict[str, Any]:
         # 客户端按哪个构建编的用例：与设备自述的构建不符就不 ready（老客户端不带，照查但注明没核对）。床上装的构建
         # 以设备自述为准（build_install 之后就变了）；配置的 hub.build 只定框架登录设备用哪一段凭据。
@@ -568,6 +588,17 @@ class Gateway:
                 not all(isinstance(v, str) and re.fullmatch("[a-z][a-z0-9_.-]{0,63}", v) for v in resources)
                 or len(set(resources)) != len(resources)):
             raise ToolError("services must be a list of distinct registered names")
+        if type(args.get("services_only", False)) is not bool:
+            raise ToolError("services_only must be boolean")
+        if args.get("services_only"):
+            if not resources or "device_build" in args:
+                raise ToolError("services_only needs at least one service and no device_build")
+            self._lease(caller, args)
+            with self.state.bed_lock() as locked:
+                if not locked:
+                    raise ToolError("bed busy: a run is in progress")
+                self._set_stage("precheck")
+                return {"services": self._read_services(resources)}
         wanted = args.get("device_build")
         build_checked = wanted not in (None, "")
         if build_checked and not mysql_safe_build(str(wanted)):
@@ -651,14 +682,14 @@ class Gateway:
                             self._observed_builds[lease["lease_id"]] = reported
         else:
             add("device_build", False, "no bed_probes.build in the bundle grammar")
-        registered = {s["name"]: s for s in cfg.bed_services if "name" in s}
         readings = []
-        for name in resources:
-            service = registered.get(name)
-            reading = (read_service(service, self._service_authorization) if service else
-                       {"name": name, "registered": False, "ok": False})
-            readings.append(reading)
-            add("service", reading["ok"] is True, name)
+        if resources:
+            with self.state.bed_lock() as locked:
+                if not locked:
+                    raise ToolError("bed busy: a run is in progress")
+                readings = self._read_services(resources)
+            for reading in readings:
+                add("service", reading["ok"] is True, reading["name"])
         out = {"ready": all(c["ok"] for c in checks), "checks": checks, "device_builds": builds,
                **({"services": readings} if resources else {}),
                "build_checked": build_checked, "device_count": len(ips),
@@ -916,7 +947,7 @@ class Gateway:
         framework.device_section(framework.read_conf(self.cfg), self.cfg.build, self.cfg.device_section)
         cache = self.cfg.state_dir / "bed_topology.json"
         # 常驻服务清单来自网关配置，不进探测缓存：改了配置下一次调用就看得到
-        services = {"services": [{k:v for k,v in item.items() if k != "auth_ref"} for item in self.cfg.bed_services]}
+        services = {"services": [{k:v for k,v in item.items() if k not in ("auth_ref", "device_index")} for item in self.cfg.bed_services]}
         if not args.get("refresh") and self._topology_lease == lease["lease_id"]:
             try:
                 return {**json.loads(cache.read_text(encoding="utf-8")), **services}

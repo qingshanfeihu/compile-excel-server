@@ -690,6 +690,26 @@ def bed_hosts(cfg: GatewayConfig, hosts: dict[str, str]) -> dict[str, Any]:
     return out.get("hosts") or {}
 
 
+def _file_frame(command: str, reply: dict[str, Any]) -> dict[str, Any] | None:
+    """Accept a complete byte frame only. Terminal text is not a file digest."""
+    import base64
+    import hashlib
+    match = re.fullmatch(r'curl "file://(/[A-Za-z0-9_./-]{1,150}) --silent --show-error --max-filesize 4096"', command)
+    if (not match or reply.get("command") != command or not reply.get("reached_device") or
+            any(reply.get(k) for k in ("error", "truncated", "syntax_error", "authentication_failed"))):
+        return None
+    try:
+        raw = base64.b64decode(reply["raw_output_base64"], validate=True)
+    except (KeyError, TypeError, ValueError):
+        return None
+    # Only a payload with an unambiguous boundary can be compared. Discard terminal
+    # translations instead of reconstructing missing bytes or trimming whitespace.
+    frame = re.fullmatch(re.escape(command.encode("ascii")) + rb"\r?\n([^\x00\r\x1b]{1,4096}?)\r\n[A-Za-z0-9_.-]+#[ \t]*", raw)
+    if not frame or frame[1].startswith(b"curl: ("):
+        return None
+    return {"path": match[1], "bytes": len(frame[1]), "sha256": hashlib.sha256(frame[1]).hexdigest()}
+
+
 def probe(cfg: GatewayConfig, command: str, build: str, device_index: int) -> dict[str, Any]:
     parser = read_conf(cfg)
     ips = device_ips(parser)
@@ -714,6 +734,11 @@ def probe(cfg: GatewayConfig, command: str, build: str, device_index: int) -> di
         else:
             result = {key: scrub_text(reply[key]) for key in text_fields if key in reply}
             result.update({key: reply[key] for key in flag_fields if key in reply})
+            if command.startswith('curl "file://'):
+                result.pop("output", None)
+                observation = _file_frame(command, reply)
+                if observation:
+                    result["file_observation"] = observation
         result['reached_device'] = result.get('reached_device') is True or marker.exists()
     finally:
         marker.unlink(missing_ok=True)

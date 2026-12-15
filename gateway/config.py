@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 _SAFE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-SERVICE_PROTOS = ("http", "https", "tcp", "udp", "dns")
+SERVICE_PROTOS = ("http", "https", "tcp", "udp", "dns", "telnet", "scp", "file")
 
 
 class ConfigError(ValueError):
@@ -70,6 +70,7 @@ class GatewayConfig:
     login_timeout_s: int = 10
     # 本床常驻服务（运维维护的清单，bed_topology 原样带给客户端）：{host, ip, proto, port, note}
     bed_services: tuple[dict[str, Any], ...] = ()
+    sample_directory: Path | None = None
     # 装构建（build_install）：框架升级用例所在目录（smoke_test 下）和 conf 里第 i 台设备的升级用例；缺省是 InfoTest 的
     # smoke_test/system/upgrade/99999999{0,1,2}.py
     upgrade_dir: str = "system/upgrade"
@@ -115,7 +116,7 @@ def _safe(value: Any, what: str) -> str:
 
 
 def _services(raw: Any) -> tuple[dict[str, Any], ...]:
-    """[[bed.services]]：host 名、ip 地址、proto（http/https/tcp/udp/dns）、port、note（可省）。"""
+    """Named services are configured on the gateway. The caller supplies only registered names."""
     if raw in (None, []):
         return ()
     if not isinstance(raw, list) or not all(isinstance(item, dict) for item in raw):
@@ -123,7 +124,7 @@ def _services(raw: Any) -> tuple[dict[str, Any], ...]:
     out = []
     for index, item in enumerate(raw):
         where = f"bed.services[{index}]"
-        unknown = set(item) - {"host", "ip", "proto", "port", "note", "name", "file", "auth_ref"}
+        unknown = set(item) - {"host", "ip", "proto", "port", "note", "name", "file", "auth_ref", "device_index", "probe_path"}
         if unknown:
             raise ConfigError(f"{where} 有未知字段：{', '.join(sorted(unknown))}")
         host = _safe(item.get("host"), f"{where}.host")
@@ -135,7 +136,10 @@ def _services(raw: Any) -> tuple[dict[str, Any], ...]:
         if proto not in SERVICE_PROTOS:
             raise ConfigError(f"{where}.proto 只能是 {'/'.join(SERVICE_PROTOS)}：{proto!r}")
         port = item.get("port")
-        if isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
+        if proto == "file":
+            if type(port) is not int or port != 0 or "file" not in item:
+                raise ConfigError(f"{where} 本机文件须登记文件信息，端口填 0")
+        elif isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
             raise ConfigError(f"{where}.port 必须是 1–65535 的整数：{port!r}")
         note = item.get("note", "")
         if not isinstance(note, str):
@@ -146,20 +150,33 @@ def _services(raw: Any) -> tuple[dict[str, Any], ...]:
             if not re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", name) or any(s.get("name") == name for s in out):
                 raise ConfigError(f"{where}.name 必须是唯一的服务名")
             service["name"] = name
+        if "device_index" in item:
+            if proto != "file" or type(item["device_index"]) is not int or item["device_index"] < 0:
+                raise ConfigError(f"{where}.device_index 只可用于设备本机文件，须为非负整数")
+            service["device_index"] = item["device_index"]
+        if "probe_path" in item:
+            path = item["probe_path"]
+            if (proto not in ("https", "http") or "name" not in service or "file" in item or
+                    not isinstance(path, str) or not re.fullmatch(r"/[a-zA-Z0-9._/-]{1,511}", path) or
+                    any(p in (".", "..", "") for p in path[1:].split("/"))):
+                raise ConfigError(f"{where}.probe_path 须为命名 HTTP 服务的检查路径，不能同时指定文件")
+            service["probe_path"] = path
+        if proto == "scp" and not ("auth_ref" in item and "file" in item):
+            raise ConfigError(f"{where} SCP 需要文件和本地认证引用")
         if "auth_ref" in item:
-            if ("name" not in service or proto != "https" or
+            if ("name" not in service or proto not in ("https", "scp") or
                     not re.fullmatch(r"vault:[a-zA-Z0-9_.-]{1,100}", str(item["auth_ref"]))):
-                raise ConfigError(f"{where}.auth_ref 只接受已命名 HTTPS 服务的本地凭据引用")
+                raise ConfigError(f"{where}.auth_ref 只接受已命名的 HTTPS 或 SCP 服务的本地凭据引用")
             service["auth_ref"] = item["auth_ref"]
         if "file" in item:
             file = item["file"]
-            if ("name" not in service or proto not in ("http", "https") or not isinstance(file, dict)
+            if ("name" not in service or proto not in ("http", "https", "file", "scp") or not isinstance(file, dict)
                     or set(file) != {"path", "bytes", "sha256"} or not isinstance(file["path"], str)
                     or not re.fullmatch(r"/[A-Za-z0-9_./~-]{1,511}", file["path"])
                     or ".." in file["path"].split("/") or file["path"].startswith("//")
                     or type(file["bytes"]) is not int or not 0 <= file["bytes"] <= 2**53 - 1
                     or not re.fullmatch("[a-f0-9]{64}", str(file["sha256"]))):
-                raise ConfigError(f"{where}.file 需要已命名的 HTTP 服务、文件路径、字节数和 SHA-256")
+                raise ConfigError(f"{where}.file 需要命名服务、文件路径、字节数和 SHA-256")
             service["file"] = dict(file)
         out.append(service)
     return tuple(out)
@@ -269,6 +286,7 @@ def load(path: Path) -> GatewayConfig:
         init_step_timeout_s=int(init.get("step_timeout_s") or 5),
         login_timeout_s=int(init.get("login_timeout_s") or 10),
         bed_services=_services(bed.get("services")),
+        sample_directory=_path(bed.get("sample_directory"), "bed.sample_directory", required=False),
         upgrade_dir=upgrade_dir,
         upgrade_cases=tuple(_safe(case, "upgrade.cases") for case in upgrade_cases),
         upgrade_image_source=image_source,

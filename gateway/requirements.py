@@ -4,11 +4,141 @@ from __future__ import annotations
 import hashlib
 import json
 import http.client
+import os
+from pathlib import Path
+import re
 import socket
+import stat
+import subprocess
 from typing import Any
 
 
-def read_service(service: dict[str, Any], authorize=None) -> dict[str, Any]:
+def _telnet(service, result):
+    # Only negotiate the option offered by the peer. No login or terminal input.
+    with socket.create_connection((service["ip"], service["port"]), timeout=5) as client:
+        greeting = client.recv(3, socket.MSG_WAITALL)
+        if len(greeting) != 3 or greeting[0] != 255 or greeting[1] not in (251, 253):
+            return result
+        answer = 254 if greeting[1] == 251 else 252
+        client.sendall(bytes([255, answer, greeting[2]]))
+        return dict(result, available=True, ok=True, negotiated=True)
+
+
+def _approved_root(cfg):
+    base = cfg.sample_directory if cfg else None
+    if base is None:
+        return None
+    metadata = base.lstat()
+    if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
+        return None
+    return base
+
+
+def _measure(result, data, target):
+    file = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    return dict(result, available=True, file=file, ok=all(file[k] == target[k] for k in file))
+
+
+def _sample(service, result, cfg):
+    base = _approved_root(cfg)
+    if base is None:
+        return result
+    current = json.loads((base / "fixture.json").read_bytes())
+    target = service["file"]
+    if (service["ip"] != current["bind"] or service["host"] != current["host"] or
+            target["path"] not in current["files"]):
+        return result
+    declared = current["files"][target["path"]]
+    if service["proto"] == "file":
+        sample = declared["source"]
+        if Path(sample).name != sample or sample in ("", ".", ".."):
+            return result
+        # Never use a path from the workbook, or read an appliance file on the console.
+        if not stat.S_ISDIR((base / "samples").lstat().st_mode):
+            return result
+        try:
+            with os.fdopen(os.open(base / "samples" / sample, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+                if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                    return result
+                return _measure(result, file.read(target["bytes"] + 1), target)
+        except FileNotFoundError:
+            return dict(result, available=True, status=404, ok=False)
+    if (service["auth_ref"] != current["archive_auth_ref"] or service["port"] != current["scp"] or
+            target["path"] != current["archive"] or target["bytes"] > 64 * 1024**2):
+        return result
+    # The credential and pinned host key belong exclusively to this private read-only fixture.
+    home = base / "client-sandbox"
+    login = base / "reader.netrc"
+    known = home / ".ssh" / "known_hosts"
+    for path in (login, known):
+        attrs = path.lstat()
+        if (not stat.S_ISREG(attrs.st_mode) or attrs.st_uid != os.geteuid() or attrs.st_mode & 0o077 or
+                not path.resolve().is_relative_to(base.resolve())):
+            return result
+    if hashlib.sha256(known.read_bytes()).hexdigest() != current["known_hosts_sha256"]:
+        return result
+    addr = service["ip"] if ":" not in service["ip"] else "[" + service["ip"] + "]"
+    download = subprocess.run(
+        ["/usr/bin/curl", "-q", "--silent", "--noproxy", "*", "--max-time", "15",
+         "--max-filesize", str(target["bytes"]), "--proto", "=scp", "--netrc-file", str(login),
+         "scp://%s:%d%s" % (addr, service["port"], target["path"])],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        env={"PATH": "/usr/bin:/bin", "HOME": str(home), "CURL_HOME": str(home)}, timeout=20, check=False)
+    if download.returncode == 67:
+        return dict(result, available=True, authenticated=False, ok=False)
+    if download.returncode:
+        return result
+    return _measure(dict(result, authenticated=True), download.stdout, target)
+
+
+def _device_file(service, result, cfg, probe):
+    # A device-local artifact needs the device's own reader, never a directory on the jump host.
+    from . import framework
+    base = _approved_root(cfg)
+    if base is None or probe is None:
+        return result
+    permitted = json.loads((base / "fixture.json").read_bytes()).get("device_files", [])
+    binding = {k: service[k] for k in ("device_index", "host", "ip", "file")}
+    if binding not in permitted:
+        return result
+    device = service["device_index"]
+    ips = framework.device_ips(framework.read_conf(cfg))
+    if device >= len(ips) or ips[device] != service["ip"]:
+        return result
+    response = probe('curl "--version"', device)
+    if response.get("error") or response.get("truncated") or not response.get("reached_device"):
+        return result
+    lines = response.get("output","").splitlines()
+    protocols = [m[1].split() for line in lines if (m := re.fullmatch(r"Protocols: ([a-z0-9]+(?: [a-z0-9]+)*) *", line.strip()))]
+    if len(protocols) == 1 and any(re.fullmatch(r"curl [0-9]+\.[0-9]+(?:\.[0-9]+)? .*", l) for l in lines):
+        result = dict(result, client_protocols=protocols[0], source_device=service["host"])
+        if "file" not in protocols[0]:
+            return dict(result, ok=False, client_supports_protocol=False)
+    # Only a purpose-bound, complete file reading can establish a byte match.
+    target = service["file"]
+    if (not re.fullmatch(r"/[A-Za-z0-9_./-]{1,150}", target["path"]) or
+            any(part in ("", ".", "..") for part in target["path"][1:].split("/")) or target["bytes"] > 4096):
+        return result
+    reply = probe('curl "file://' + target["path"] + ' --silent --show-error --max-filesize 4096"', device)
+    if (not reply.get("reached_device") or reply.get("truncated") or reply.get("error") or reply.get("syntax_error")):
+        return result
+    # A terminal rendering is not a byte receipt. Keep it unknown if the adapter did not
+    # independently observe the exact size and digest, or the file's absence.
+    evidence = reply.get("file_observation")
+    if not isinstance(evidence, dict) or evidence.get("path") != target["path"]:
+        return result
+    if evidence.get("absent") is True:
+        return dict(result, available=True, status=404, ok=False)
+    if (type(evidence.get("bytes")) is not int or evidence["bytes"] < 0 or
+            not re.fullmatch(r"[a-f0-9]{64}",str(evidence.get("sha256","")))):
+        return result
+    file = {k:evidence[k] for k in ("bytes","sha256")}
+    if not all(file[k] == target[k] for k in file):
+        return result
+    return dict(result, available=True, file=file, ok=True)
+
+
+def read_service(service: dict[str, Any], authorize=None, *, cfg=None, device_probe=None) -> dict[str, Any]:
     # Do not follow redirects or repeat an authentication attempt. The endpoint, file and
     # optional credential reference come from the local bed configuration, never the caller.
     binding = [service["host"], service["ip"], service["port"], service["proto"],
@@ -20,6 +150,12 @@ def read_service(service: dict[str, Any], authorize=None) -> dict[str, Any]:
     target = service.get("file")
     connection = None
     try:
+        if protocol == "telnet":
+            return _telnet(service, result)
+        if protocol == "file" and "device_index" in service:
+            return _device_file(service, result, cfg, device_probe)
+        if protocol in ("file", "scp"):
+            return _sample(service, result, cfg)
         if protocol == "tcp":
             with socket.create_connection((service["ip"], service["port"]), timeout=5):
                 return {**result, "available": True, "ok": True}
@@ -32,7 +168,7 @@ def read_service(service: dict[str, Any], authorize=None) -> dict[str, Any]:
             headers["Authorization"] = authorize(service["auth_ref"])
         client = http.client.HTTPSConnection if protocol == "https" else http.client.HTTPConnection
         connection = client(service["ip"], service["port"], timeout=10)
-        connection.request("GET" if target else "HEAD", target["path"] if target else "/", headers=headers)
+        connection.request("GET" if target else "HEAD", target["path"] if target else service.get("probe_path", "/"), headers=headers)
         response = connection.getresponse()
         result.update(available=True, status=response.status)
         if "auth_ref" in service:
@@ -61,7 +197,7 @@ def read_service(service: dict[str, Any], authorize=None) -> dict[str, Any]:
         return {**result, "ok": True}
     except ConnectionRefusedError:
         return {**result, "available": False, "ok": False}
-    except (OSError, http.client.HTTPException, ValueError, KeyError):
+    except (OSError, http.client.HTTPException, ValueError, KeyError, OverflowError, subprocess.TimeoutExpired):
         return result
     finally:
         if connection is not None:
