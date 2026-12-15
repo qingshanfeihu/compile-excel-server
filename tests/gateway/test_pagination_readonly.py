@@ -183,10 +183,10 @@ def test_public_probe_boundary_excludes_raw_bytes_text_and_unreviewed_metadata(t
            'raw_output_encoding':'utf-8-replace','raw_output_sha256':'private-hash',
            'raw_reference':'private-reference','reached_device':True}
     scope = {'read_conf':lambda cfg: None,'device_ips':lambda parser: ['192.0.2.70'],
-             'device_credentials':lambda parser, build: {'user':'synthetic','passwd':'synthetic'},
+             'device_credentials':lambda parser, build, explicit: {'user':'synthetic','passwd':'synthetic'},
              'agent_call':lambda *args, **kw: raw,'scrub_text':scrub,'FrameworkError':RuntimeError}
     exec(compile(isolated, str(source), 'exec'), scope)
-    reply = scope['probe'](types.SimpleNamespace(state_dir=tmp_path), 'show version', 'synthetic', 0)
+    reply = scope['probe'](types.SimpleNamespace(state_dir=tmp_path, device_section=""), 'show version', 'synthetic', 0)
     assert reply == {'command':'show version','output':'password=***','reached_device':True}
     assert scrubbed == ['show version', secret]
     assert raw['output'] == secret
@@ -292,21 +292,21 @@ def test_public_probe_scrubs_secret_exception_and_all_text_fields(tmp_path):
         seen.append(text)
         return text.replace(secret, 'password=***')
     scope = {'read_conf':lambda cfg: None,'device_ips':lambda parser: ['192.0.2.70'],
-             'device_credentials':lambda parser, build: {'user':'synthetic','passwd':'synthetic'},
+             'device_credentials':lambda parser, build, explicit: {'user':'synthetic','passwd':'synthetic'},
              'agent_call':lambda *args, **kw: reply,'scrub_text':scrub,'FrameworkError':RuntimeError}
     exec(compile(isolated, str(source), 'exec'), scope)
-    public = scope['probe'](types.SimpleNamespace(state_dir=tmp_path), 'show version', 'synthetic', 0)
+    public = scope['probe'](types.SimpleNamespace(state_dir=tmp_path, device_section=""), 'show version', 'synthetic', 0)
     assert public['error'] == 'RuntimeError: password=***'
     assert public['note'] == public['output'] == public['stderr'] == 'password=***'
     assert set(public) == {'command','output','error','note','stderr','reached_device'}
     assert seen == ['show version', secret, secret, 'RuntimeError: ' + secret, secret]
     # A malformed flag must not disclose its string or be coerced into a confirmed login.
     reply['reached_device'] = secret
-    invalid = scope['probe'](types.SimpleNamespace(state_dir=tmp_path), 'show version', 'synthetic', 0)
+    invalid = scope['probe'](types.SimpleNamespace(state_dir=tmp_path, device_section=""), 'show version', 'synthetic', 0)
     assert invalid == {'error':'agent returned malformed probe fields','reached_device':False}
     reply.clear()
     reply['raw_output_base64'] = 'opaque-private'
-    assert scope['probe'](types.SimpleNamespace(state_dir=tmp_path), 'show version', 'synthetic', 0) == invalid
+    assert scope['probe'](types.SimpleNamespace(state_dir=tmp_path, device_section=""), 'show version', 'synthetic', 0) == invalid
 
 
 # The pager prompt as the gateway recorded the device drawing it: newline, blank, --More--, blank.

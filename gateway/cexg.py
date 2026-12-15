@@ -71,7 +71,9 @@ def cmd_check(config: Path, *, upgrade: bool = False) -> int:
     checks.append({"check": "py38", "ok": cfg.py38.is_file()})
     checks.append({"check": "test_xlsx", "ok": (cfg.apv_src / "lib" / "test_xlsx.py").is_file()})
     try:
-        ips = framework.device_ips(framework.read_conf(cfg))
+        parser = framework.read_conf(cfg)
+        framework.device_credentials(parser, cfg.build, cfg.device_section)
+        ips = framework.device_ips(parser)
         checks.append({"check": "conf", "ok": bool(ips), "devices": len(ips)})
     except framework.FrameworkError as exc:
         checks.append({"check": "conf", "ok": False, "error": str(exc)})

@@ -14,6 +14,58 @@ from gateway.agent import jumphost_agent
 from test_gateway import ALICE, _lease
 
 
+def test_probe_rejects_ambiguous_device_sections_before_connecting(fake_env, monkeypatch):
+    from dataclasses import replace
+
+    cfg = fake_env["gateway"].cfg
+    path = cfg.conf_path
+    path.write_text(path.read_text() + "\n[alternative]\nuser = synthetic\npasswd = never-sent\n")
+    calls = []
+    def transport(_cfg, req, **kw):
+        calls.append(req["user"])
+        return {"output": "synthetic", "reached_device": True}
+    monkeypatch.setattr(framework, "agent_call", transport)
+    with pytest.raises(framework.FrameworkError):
+        framework.probe(cfg, "show version", "unqualified", 0)
+    with pytest.raises(framework.FrameworkError):
+        framework.probe(replace(cfg, device_section="missing"), "show version", "unqualified", 0)
+    assert calls == []
+    framework.probe(replace(cfg, device_section="alternative"), "show version", "unqualified", 0)
+    assert calls == ["synthetic"]
+
+
+def test_device_authentication_refusal_blocks_further_contacts_in_the_running_gateway(fake_env, monkeypatch):
+    gateway = fake_env["gateway"]
+    lease = _lease(gateway)
+    calls = []
+    def refuse(_cfg, req, **kw):
+        calls.append(req["op"])
+        return {"error": "synthetic", "authentication_failed": True, "reached_device": False}
+    monkeypatch.setattr(framework, "agent_call", refuse)
+    monkeypatch.setattr(framework, "device_reachable", lambda *a, **kw: True)
+    first = gateway.call(ALICE, "env_prepare", lease)
+    assert first["ok"] is False and first["reached_device"] is False
+    for index in (0, 1):
+        again = gateway.call(ALICE, "probe_show", {**lease, "command":"show version", "device_index":index})
+        assert not again["ok"]
+    assert not gateway.call(ALICE, "bed_topology", lease)["ok"]
+    assert calls == ["probe"]
+
+
+def test_agent_marks_an_authentication_refusal_by_exception_type(monkeypatch):
+    class Refused(Exception):
+        pass
+
+    def connect(**kw):
+        raise Refused("synthetic denial")
+    client = types.SimpleNamespace(set_missing_host_key_policy=lambda policy: None,
+                                   connect=connect, close=lambda: None)
+    monkeypatch.setitem(sys.modules, "paramiko", types.SimpleNamespace(
+        SSHClient=lambda: client, AutoAddPolicy=object, AuthenticationException=Refused))
+    answer = jumphost_agent.op_probe({"ip":"192.0.2.70", "user":"u", "passwd":"p", "command":"show version"})
+    assert answer["authentication_failed"] is True and answer["reached_device"] is False
+
+
 class FakeChan:
     """invoke_shell 的替身：每条发出去的命令对应一串分块到达的回显。"""
 

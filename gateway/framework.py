@@ -98,21 +98,25 @@ def credential_sections(parser: configparser.ConfigParser, build: str) -> list[s
         s for s in parser.sections() if s not in ("comm", "other", "env")]
 
 
-def device_credentials(parser: configparser.ConfigParser, build: str) -> dict[str, str]:
-    """按构建名选设备段（与 InfoTest _parse_device_conn 同一规则），取 user/passwd/hostname。"""
+def device_section(parser: configparser.ConfigParser, build: str, explicit: str = "") -> str:
+    """A configured binding or the unique section, never the first of several accounts."""
+    if explicit:
+        if explicit in ("comm", "other", "env") or not parser.has_section(explicit):
+            raise FrameworkError("framework.device_section does not name a device section in the conf")
+        return explicit
     sections = credential_sections(parser, build)
-    found: dict[str, str] = {}
-    for name in sections:
-        user = parser.get(name, "user", fallback="")
-        passwd = parser.get(name, "passwd", fallback="") or parser.get(name, "password",
-                                                                          fallback="")
-        if user and passwd:
-            found = {"user": user, "passwd": passwd,
-                     "hostname": parser.get(name, "hostname", fallback="")}
-            break
-    if not found:
+    if len(sections) != 1:
+        raise FrameworkError("the build does not uniquely select a device account; set framework.device_section")
+    return sections[0]
+
+
+def device_credentials(parser: configparser.ConfigParser, build: str, explicit: str = "") -> dict[str, str]:
+    name = device_section(parser, build, explicit)
+    user = parser.get(name, "user", fallback="")
+    passwd = parser.get(name, "passwd", fallback="") or parser.get(name, "password", fallback="")
+    if not user or not passwd:
         raise FrameworkError("device credentials not found in the framework conf")
-    return found
+    return {"user": user, "passwd": passwd, "hostname": parser.get(name, "hostname", fallback="")}
 
 
 def conf_secrets(cfg: GatewayConfig) -> set[str]:
@@ -259,6 +263,13 @@ def upgrade_inventory(cfg: GatewayConfig) -> tuple[list[tuple[str, Path]], list[
 
     def record(name: str, ok: bool, detail: str) -> None:
         checks.append({"check": name, "ok": ok, **({} if ok else {"error": detail})})
+
+    try:
+        device_credentials(conf, cfg.build, cfg.device_section)
+    except FrameworkError as exc:
+        record("device_section", False, str(exc))
+    else:
+        record("device_section", True, "")
 
     raw = conf.get("comm", "ssh_ips", fallback="")
     record("device_addresses", count > 0 and len(raw.split(",")) == count == len(set(addresses)),
@@ -652,7 +663,7 @@ def probe(cfg: GatewayConfig, command: str, build: str, device_index: int) -> di
     ips = device_ips(parser)
     if not 0 <= device_index < len(ips):
         raise FrameworkError(f"device_index {device_index} is not in the framework conf")
-    creds = device_credentials(parser, build)
+    creds = device_credentials(parser, build, cfg.device_section)
     # Preserve the device fact even if the proxy loses its JSON reply after login.
     import uuid
     marker = cfg.state_dir / ('probe-' + uuid.uuid4().hex + '.login')
@@ -662,7 +673,7 @@ def probe(cfg: GatewayConfig, command: str, build: str, device_index: int) -> di
                                  "login_marker": str(marker)}, timeout=90)
         # Raw terminal captures are internal: an opaque encoding bypasses text scrubbing.
         text_fields = ("command", "output", "note", "error", "stderr")
-        flag_fields = ("reached_device", "syntax_error", "truncated")
+        flag_fields = ("reached_device", "syntax_error", "truncated", "authentication_failed")
         valid = isinstance(reply, dict) and ('output' in reply or 'error' in reply) and all(
             key not in reply or isinstance(reply[key], str) for key in text_fields
         ) and all(key not in reply or isinstance(reply[key], bool) for key in flag_fields)

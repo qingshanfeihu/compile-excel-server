@@ -214,6 +214,7 @@ class Gateway:
         self._literals: tuple[float, frozenset[str]] | None = None
         # The build env_prepare saw the devices report, by lease: the runner's --build (its result table) follows it.
         self._observed_builds: dict[str, str] = {}
+        self._device_login_blocked = False
         self.audit_path = cfg.state_dir / "audit.log"
         self._audit = AuditChain(self.audit_path)
         self._audit_delivery_lock = threading.Lock()
@@ -536,6 +537,19 @@ class Gateway:
         return status
 
     # ── 环境自检 ──────────────────────────────────────────
+    def _check_device_login(self) -> None:
+        if self._device_login_blocked:
+            raise ToolError("device authentication was refused; check the device section before restarting the gateway")
+
+    def _device_probe(self, command: str, index: int) -> dict[str, Any]:
+        self._check_device_login()
+        reply = framework.probe(self.cfg, command, self.cfg.build, index)
+        if reply.get("authentication_failed") is True:
+            self._device_login_blocked = True
+            self._observed_builds.clear()
+            self._check_device_login()
+        return reply
+
     def env_prepare(self, caller: Caller, args: dict[str, Any]) -> dict[str, Any]:
         # 客户端按哪个构建编的用例：与设备自述的构建不符就不 ready（老客户端不带，照查但注明没核对）。床上装的构建
         # 以设备自述为准（build_install 之后就变了）；配置的 hub.build 只定框架登录设备用哪一段凭据。
@@ -562,7 +576,7 @@ class Gateway:
         try:
             parser = framework.read_conf(cfg)
             ips = framework.device_ips(parser)
-            framework.device_credentials(parser, cfg.build)
+            framework.device_credentials(parser, cfg.build, cfg.device_section)
             add("framework_conf", bool(ips), f"{len(ips)} device(s) in conf: "
                 + ", ".join(f"APV_{i}" for i in range(len(ips))))
             # hub 结果解析按 conf 顺序把 runner 日志行归到 APV_<i>：IP 按 conf 原顺序交出，
@@ -599,7 +613,7 @@ class Gateway:
                 else:
                     self._set_stage("probe")
                     for index in range(len(ips)):
-                        out = framework.probe(cfg, str(probe_spec["cmd"]), cfg.build, index)
+                        out = self._device_probe(str(probe_spec["cmd"]), index)
                         self._progress.reached |= bool(out.get("reached_device"))
                         match = re.search(str(probe_spec["extract"]), out.get("output") or "")
                         observed = mysql_safe_build(match.group(1).strip()) if match else None
@@ -607,7 +621,7 @@ class Gateway:
                         if not observed:
                             add("device_build", False, out.get("error") or "build not found in output")
                             break
-                        family = framework.credential_sections(parser, observed) == framework.credential_sections(parser, cfg.build)
+                        family = framework.credential_sections(parser, observed) == [framework.device_section(parser, cfg.build, cfg.device_section)]
                         asked = not build_checked or mysql_safe_build(str(wanted)) == observed
                         add("device_build", family and asked and observed == builds[0]["build"],
                             f"device {index} reports {observed}"
@@ -639,6 +653,7 @@ class Gateway:
 
     # ── 上机 ──────────────────────────────────────────────
     def case_submit(self, caller: Caller, args: dict[str, Any]) -> dict[str, Any]:
+        self._check_device_login()
         try:
             data = base64.b64decode(str(args.get("xlsx_b64") or ""), validate=True)
         except (binascii.Error, ValueError):
@@ -649,7 +664,9 @@ class Gateway:
         frozen = gates.freeze(data)
         if frozen.managed_execution is not None and not args.get("request_id"):
             raise ToolError("managed execution requires request_id")
-        device_count = len(framework.device_ips(framework.read_conf(self.cfg)))
+        parser = framework.read_conf(self.cfg)
+        framework.device_section(parser, self.cfg.build, self.cfg.device_section)
+        device_count = len(framework.device_ips(parser))
         gates.check(frozen, grammar=self.grammar(), credential_literals=self.credential_literals(),
                     device_count=device_count)
         submit = framework.safe(frozen.autoids[0], "autoid")
@@ -659,6 +676,7 @@ class Gateway:
             raise ToolError("bed busy: another run or device operation is in progress")
         try:
             # 冻结、取规则、抽凭据字面量可能要几十秒：租约在这期间过期或被接管，就不能再上机
+            self._check_device_login()
             lease = self._lease(caller, args)
             self._set_stage("staging")
             task_id = f"cex_{random_secrets.token_hex(16)}"
@@ -684,6 +702,7 @@ class Gateway:
                 "submit_autoid": submit, "module": module}
 
     def build_install(self, caller: Caller, args: dict[str, Any]) -> dict[str, Any]:
+        self._check_device_login()
         try:
             data = base64.b64decode(str(args.get("install_b64") or ""), validate=True)
             request = json.loads(data.decode("utf-8"))
@@ -717,6 +736,7 @@ class Gateway:
         if fd is None:
             raise ToolError("bed busy: another run or device operation is in progress")
         try:
+            self._check_device_login()
             lease = self._lease(caller, args)
             self._set_stage("staging")
             task_id = f"cex_{random_secrets.token_hex(16)}"
@@ -830,7 +850,7 @@ class Gateway:
             if not locked:
                 raise ToolError("bed busy: a run is in progress")
             self._set_stage('probe')
-            result = framework.probe(self.cfg, command.strip(), self.cfg.build, index)
+            result = self._device_probe(command.strip(), index)
         self._set_stage("probe")
         self._progress.reached = bool(result.get("reached_device"))
         if "error" in result:
@@ -841,6 +861,9 @@ class Gateway:
         from . import bed
 
         self._lease(caller, args)
+        self._set_stage("probe")
+        self._check_device_login()
+        framework.device_section(framework.read_conf(self.cfg), self.cfg.build, self.cfg.device_section)
         cache = self.cfg.state_dir / "bed_topology.json"
         # 常驻服务清单来自网关配置，不进探测缓存：改了配置下一次调用就看得到
         services = {"services": [{k:v for k,v in item.items() if k != "auth_ref"} for item in self.cfg.bed_services]}
@@ -851,7 +874,7 @@ class Gateway:
                 pass
         def topology_probe(index):
             self._set_stage('probe')
-            result = framework.probe(self.cfg,'show ip address',self.cfg.build,index)
+            result = self._device_probe('show ip address', index)
             self._progress.reached |= bool(result.get('reached_device'))
             return result.get('output') or ''
         self._set_stage('bed_busy')
@@ -925,7 +948,8 @@ class Gateway:
                                             caller.subject, lease["lease_id"])
         self._set_stage('initialization')
         parser = framework.read_conf(self.cfg)
-        creds = framework.device_credentials(parser, self.cfg.build)
+        self._check_device_login()
+        creds = framework.device_credentials(parser, self.cfg.build, self.cfg.device_section)
         results = []
         self._set_stage('bed_busy')
         with self.state.bed_lock() as locked:

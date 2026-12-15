@@ -306,6 +306,8 @@ def op_probe(req):
         out, complete = read_until_prompt(chan, prompt, COMMAND_WAIT_S, raw_bytes=wire_bytes)
     except Exception as exc:
         result = {"error": "%s: %s" % (type(exc).__name__, exc), "reached_device": reached}
+        if isinstance(exc, getattr(paramiko, "AuthenticationException", ())):
+            result["authentication_failed"] = True
         result.update(_probe_wire_capture(wire_bytes))
         return result
     finally:
