@@ -647,6 +647,8 @@ class Gateway:
         lease = self._lease(caller, args)
         self._set_stage("precheck")
         frozen = gates.freeze(data)
+        if frozen.managed_execution is not None and not args.get("request_id"):
+            raise ToolError("managed execution requires request_id")
         device_count = len(framework.device_ips(framework.read_conf(self.cfg)))
         gates.check(frozen, grammar=self.grammar(), credential_literals=self.credential_literals(),
                     device_count=device_count)
@@ -666,7 +668,7 @@ class Gateway:
             self.state.record_task(
                 task_id=task_id, lease_id=lease["lease_id"], token=lease["token"],
                 holder=caller.subject, module=module, autoid=submit, build=build,
-                case_ids=list(frozen.autoids), xlsx_sha256=frozen.sha256,
+                case_ids=list(frozen.autoids), xlsx_sha256=frozen.sha256, managed_execution=frozen.managed_execution,
                 staging_dir=staged["staging_dir"], deliver_epoch=deliver_epoch,
                 created_at=time.time(), request_id=args.get("request_id"))
             if args.get('request_id'):

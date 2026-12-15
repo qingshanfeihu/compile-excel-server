@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from string import Formatter
 from threading import Lock
+from pathlib import Path
 from typing import FrozenSet, Optional
 
 
@@ -38,6 +39,8 @@ class Account:
 
 
 class SessionProvider:
+    gateway_root = Path(__file__).resolve().parents[2]
+
     def __init__(self, *, task, accounts, devices, store, api=None, recovery=None):
         self.recovery = recovery
         self._task, self._devices, self._store = task, devices, store
@@ -69,6 +72,8 @@ class Binding:
                         account.segment == step['segment'] and account.identity == step['identity'] and
                         method in account.methods and method in ('cmd_config', 'cmds_config', 'cmd_enable', 'array_config', 'batch_cli'))
                 require(step.get('channel') == account.channel)
+                if account.channel == 'api':
+                    require(method == 'batch_cli')
                 if method == 'array_config':
                     require(account.segment is None and account.channel == 'console')
                 if method == 'batch_cli':
@@ -106,6 +111,18 @@ class Binding:
             require('input' not in result and result['template'] == result['rendered'])
         self._command = result['rendered']
         return result
+
+    def initialize(self, index, obj, method, args, keywords):
+        require(self._task.active() is True and self._pending is None)
+        return self._task.initialize(index, obj, method, args, keywords)
+
+    def record_return(self, item, row, output):
+        record = getattr(self._task, 'record_return', None)
+        if record:
+            record(item, row, output)
+
+    def selection(self, device, raw, value):
+        self._task.selection(device, raw, value)
 
     def output(self, item, row):
         pending, step, _, _ = self._pending
@@ -165,11 +182,24 @@ class Session:
         require(self.observe() == {'segment': self._account.segment, 'identity': self._account.identity})
         capture = getattr(self._task, 'capture', None)
         monitor = nullcontext()
-        if capture is not None and capture.required(self._item, step['row']):
+        flows = {rule['equals']['flow_sha256'] for rule in step.get('observations', ())
+                 if 'flow_sha256' in rule['equals']}
+        needs_capture = capture is not None and capture.required(self._item, step['row'])
+        require(not flows or (needs_capture and len(flows) == 1))
+        if needs_capture:
             monitor = capture_request(capture, item=self._item, row=step['row'], device=step['object'],
-                                      correlation=self._task.correlation(self._item,step['row']))
-        with monitor:
-            return self._send(command)
+                                      correlation=self._task.correlation(self._item,step['row']),
+                                      expected_flow=next(iter(flows),None))
+        with monitor as traffic:
+            result = self._send(command)
+        if flows:
+            for observation in result.get('observations', ()):
+                # A device assertion cannot stand in for the independently recorded flow.
+                observed = observation['facts']
+                observed.pop('flow_sha256',None)
+                observed.pop('flow_found',None)
+                observed.update(traffic)
+        return result
 
     def _send(self, command):
         step = self._step
