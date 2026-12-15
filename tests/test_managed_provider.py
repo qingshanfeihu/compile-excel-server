@@ -1,0 +1,57 @@
+import unittest
+from types import SimpleNamespace
+
+from gateway.agent.managed_provider import Account, Binding, Session, SessionProvider, Unverified, digest
+
+
+STEP = dict(row=4, object='dut', context='session', segment='unit', identity='reader',
+            method='cmd_enable', command_sha256=digest('read sample'))
+ACCOUNT = Account('unit', 'reader', 'local-reference', frozenset(['cmd_enable']), 'operator')
+
+
+class ProviderChecks(unittest.TestCase):
+    def test_crossed_workbook_or_unapproved_method(self):
+        task = SimpleNamespace(task_id='job', request_id='request', sha256='a' * 64, active=lambda: True,
+                               execution_contexts={'item': [STEP]})
+        provider = SessionProvider(task=task, accounts={}, devices=None, store=task)
+        with self.assertRaises(Unverified):
+            provider.bind(b'other workbook')
+        with self.assertRaises(Unverified):
+            Binding(task, {}, None, None, None)
+        Binding(task, {('dut', 'session'): ACCOUNT}, None, None, None)
+
+    def test_failed_restoration_stops_device_and_releases_handle(self):
+        events = []
+        handle = SimpleNamespace(restore_admin=lambda: events.append('restore'),
+                                 observe_admin=lambda: {'identity': 'other', 'segment': None},
+                                 release=lambda: events.append('release'))
+        task = SimpleNamespace(stop_device=lambda name: events.append(('stop', name)))
+        session = Session(task, handle, 'item', STEP, ACCOUNT, 'read sample', None)
+        with self.assertRaises(Unverified):
+            session.restore()
+        session.close()
+        self.assertEqual(events, ['restore', ('stop', 'dut'), 'release'])
+
+    def test_receipts_are_not_published_before_configuration_is_verified(self):
+        task = SimpleNamespace(request_id='request', sha256='b' * 64, active=lambda: True,
+                               execution_contexts={'item': [STEP]}, configuration_restored=lambda: False)
+        binding = Binding(task, {('dut', 'session'): ACCOUNT}, None, None, None)
+        with self.assertRaises(Unverified):
+            binding.publish({})
+
+    def test_register_source_must_bind_the_actual_value(self):
+        step = dict(STEP, row=8, input_register='previous', command_sha256=digest('read {}'))
+        observation = dict(row=4, output='source', value='selected')
+        evidence = dict(source_row=4, source_sha256=digest('source'), selected_sha256=digest('selected'),
+                        consumed_sha256=digest('selected'), register='previous')
+        position = dict(item='item', row=8, object='dut')
+        task = SimpleNamespace(request_id='request', sha256='b' * 64, active=lambda: True,
+                               position=lambda device: position, execution_contexts={'item': [step]},
+                               register=lambda *_: observation,
+                               resolve=lambda *_: dict(template='read {}', rendered='read selected', input=evidence))
+        binding = Binding(task, {('dut', 'session'): ACCOUNT}, None, None, None)
+        binding.current(None)
+        self.assertEqual(binding.resolve('item', 8)['rendered'], 'read selected')
+        observation['value'] = 'not-consumed'
+        with self.assertRaises(Unverified):
+            binding.resolve('item', 8)
