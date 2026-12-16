@@ -551,7 +551,7 @@ class Gateway:
 
     # ── 环境自检 ──────────────────────────────────────────
     def _check_device_login(self) -> None:
-        if self._device_login_blocked:
+        if self._device_login_blocked or (self.cfg.pin_device_keys and (self.cfg.state_dir / 'device-login-refused').exists()):
             raise DeviceAuthenticationRefused("device authentication was refused; check the device section before restarting the gateway")
 
     def _device_probe(self, command: str, index: int) -> dict[str, Any]:
@@ -559,6 +559,8 @@ class Gateway:
         reply = framework.probe(self.cfg, command, self.cfg.build, index)
         if reply.get("authentication_failed") is True:
             self._device_login_blocked = True
+            if self.cfg.pin_device_keys:
+                (self.cfg.state_dir / 'device-login-refused').touch(mode=0o600)
             self._observed_builds.clear()
             self._check_device_login()
         return reply

@@ -719,10 +719,12 @@ def probe(cfg: GatewayConfig, command: str, build: str, device_index: int) -> di
     # Preserve the device fact even if the proxy loses its JSON reply after login.
     import uuid
     marker = cfg.state_dir / ('probe-' + uuid.uuid4().hex + '.login')
+    trust = ({"device_key":str(cfg.state_dir / ("seat-%d.known_hosts" % device_index))}
+             if getattr(cfg, 'pin_device_keys', False) else {})
     try:
         reply = agent_call(cfg, {"op": "probe", "ip": ips[device_index], "user": creds["user"],
                                  "passwd": creds["passwd"], "command": command,
-                                 "login_marker": str(marker)}, timeout=90)
+                                 "login_marker": str(marker), **trust}, timeout=90)
         # Raw terminal captures are internal: an opaque encoding bypasses text scrubbing.
         text_fields = ("command", "output", "note", "error", "stderr")
         flag_fields = ("reached_device", "syntax_error", "truncated", "authentication_failed")

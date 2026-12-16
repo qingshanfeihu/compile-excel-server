@@ -50,6 +50,7 @@ class GatewayConfig:
     py38: Path = Path()
     conf_name: str = ""
     device_section: str = ""
+    pin_device_keys: bool = False
     staging_parent: Path = Path()
     default_module: str = ""
     run_max_s: int = 2400
@@ -195,6 +196,8 @@ def load(path: Path) -> GatewayConfig:
     hub = raw.get("hub") or {}
     listen = raw.get("listen") or {}
     fw = raw.get("framework") or {}
+    if type(fw.get("pin_device_keys", False)) is not bool:
+        raise ConfigError("framework.pin_device_keys 只接受 true 或 false")
     state = raw.get("state") or {}
     results = raw.get("results") or {}
     device = raw.get("device") or {}
@@ -271,6 +274,7 @@ def load(path: Path) -> GatewayConfig:
         py38=_path(fw.get("py38"), "framework.py38"),
         conf_name=_safe(conf_name, "framework.conf_name"),
         device_section=_safe(fw["device_section"], "framework.device_section") if "device_section" in fw else "",
+        pin_device_keys=fw.get("pin_device_keys", False),
         staging_parent=_path(fw.get("staging_parent"), "framework.staging_parent"),
         default_module=_safe(fw.get("default_module"), "framework.default_module"),
         run_max_s=int(fw.get("run_max_s") or 2400),

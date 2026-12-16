@@ -14,6 +14,34 @@ from gateway.agent import jumphost_agent
 from test_gateway import ALICE, _lease
 
 
+def test_managed_device_enrolment_is_authenticated_and_never_replaces_a_key(tmp_path, monkeypatch):
+    path = tmp_path / "seat.known_hosts"
+    key = types.SimpleNamespace(get_name=lambda:"synthetic", get_base64=lambda:"a2V5")
+    transport = types.SimpleNamespace(is_authenticated=lambda:False, get_remote_server_key=lambda:key)
+    policies = []
+    client = types.SimpleNamespace(get_transport=lambda:transport, load_host_keys=lambda _: None,
+        get_host_keys=lambda:types.SimpleNamespace(lookup=lambda address:address=="192.0.2.4"),
+        set_missing_host_key_policy=policies.append)
+    monkeypatch.setitem(sys.modules, "paramiko", types.SimpleNamespace(
+        AutoAddPolicy=lambda:"first", RejectPolicy=lambda:"strict"))
+    assert jumphost_agent.prepare_device_key(client,"192.0.2.4",str(path))
+    with pytest.raises(ValueError):
+        jumphost_agent.enroll_device_key(client,"192.0.2.4",str(path))
+    assert not path.exists()
+    transport.is_authenticated = lambda:True
+    jumphost_agent.enroll_device_key(client,"192.0.2.4",str(path))
+    assert path.stat().st_mode & 0o077 == 0
+    with pytest.raises(FileExistsError):
+        jumphost_agent.enroll_device_key(client,"192.0.2.5",str(path))
+    assert not jumphost_agent.prepare_device_key(client,"192.0.2.4",str(path))
+    assert policies == ["first","strict"]
+    with pytest.raises(ValueError):
+        jumphost_agent.prepare_device_key(client,"192.0.2.5",str(path))
+    path.chmod(0o644)
+    with pytest.raises(ValueError):
+        jumphost_agent.prepare_device_key(client,"192.0.2.4",str(path))
+
+
 def test_probe_rejects_ambiguous_device_sections_before_connecting(fake_env, monkeypatch):
     from dataclasses import replace
 

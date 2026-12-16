@@ -292,23 +292,55 @@ def _no_page_accepted(reply, prompt):
     return all(ln == "no page" for ln in lines[:-1])
 
 
+def prepare_device_key(client, ip, filename):
+    """Only the leased framework probe may enroll a previously unseen device."""
+    import os
+    import stat
+    import paramiko
+    if not filename or not os.path.lexists(filename):
+        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        return bool(filename)
+    info = os.lstat(filename)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise ValueError("invalid managed host key file")
+    client.load_host_keys(filename)
+    if not client.get_host_keys().lookup(ip):
+        raise ValueError("managed seat address changed")
+    client.set_missing_host_key_policy(paramiko.RejectPolicy())
+    return False
+
+
+def enroll_device_key(client, ip, filename):
+    import os
+    transport = client.get_transport()
+    if not transport or not transport.is_authenticated():
+        raise ValueError("device session is not authenticated")
+    key = transport.get_remote_server_key()
+    data = "%s %s %s\n" % (ip, key.get_name(), key.get_base64())
+    with os.fdopen(os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as saved:
+        saved.write(data)
+        saved.flush()
+        os.fsync(saved.fileno())
+
+
 def op_probe(req):
     import paramiko
 
     cmd = str(req.get("command") or "").strip()
     ssh = paramiko.SSHClient()
-    # 设备常被重装，主机密钥会变；与 InfoTest 现行做法一致
-    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     reached = False
     wire_bytes = []
     notes = []
     try:
+        enroll = prepare_device_key(ssh, req["ip"], req.get("device_key"))
         ssh.connect(hostname=req["ip"], port=22, username=req["user"], password=req["passwd"],
                 timeout=15, look_for_keys=False, allow_agent=False)
         reached = True
         if req.get('login_marker'):
             with open(req['login_marker'], 'w') as marker:
                 marker.write('logged in')
+        if enroll:
+            enroll_device_key(ssh, req["ip"], req["device_key"])
         chan = ssh.invoke_shell()
         banner, complete = read_until_prompt(chan, _PROMPT_END, PROMPT_WAIT_S)
         if not complete:
