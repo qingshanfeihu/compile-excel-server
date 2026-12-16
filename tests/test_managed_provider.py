@@ -72,3 +72,20 @@ class ProviderChecks(unittest.TestCase):
         self.assertEqual(sent,[('read',{'timeout':120})])
         self.assertEqual(actual['timeout'],120)
         self.assertEqual(actual['channel'],'console')
+
+    def test_prerequisite_batch_cli_without_observations_and_observed_api_check(self):
+        api_account = Account('seg0', 'api', 'segment.api', frozenset(['batch_cli']), 'enable', 'api')
+        prereq = dict(row=4, object='Seg0_tmp', context='segment.api', segment='seg0', identity='api',
+                      method='batch_cli', channel='api', command_sha256=digest('show segment convertion internalip seg0 192.0.2.10'))
+        obs_ok = dict(row=6, object='Seg0_tmp', context='segment.api', segment='seg0', identity='api',
+                      method='batch_cli', channel='api', command_sha256=digest('curl "http://192.0.2.10:18080/b.txt"'),
+                      observations=[{'id': 'api-transfer@1', 'resource': 'http-api',
+                                     'equals': {'api_ok': True, 'command_ok': True, 'business_ok': True}}])
+        task = SimpleNamespace(request_id='req', sha256='c' * 64, active=lambda: True,
+                               execution_contexts={'item': [prereq, obs_ok]})
+        Binding(task, {('Seg0_tmp', 'segment.api'): api_account}, None, None, lambda *a, **k: {})
+        bad_obs = dict(obs_ok, observations=[{'id': 'api-transfer@1', 'resource': 'http-api', 'equals': {'api_ok': True}}])
+        bad_task = SimpleNamespace(request_id='req', sha256='c' * 64, active=lambda: True,
+                                   execution_contexts={'item': [bad_obs]})
+        with self.assertRaises(Unverified):
+            Binding(bad_task, {('Seg0_tmp', 'segment.api'): api_account}, None, None, lambda *a, **k: {})

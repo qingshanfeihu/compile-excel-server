@@ -78,8 +78,9 @@ class Binding:
                     require(account.segment is None and account.channel == 'console')
                 if method == 'batch_cli':
                     require(callable(api) and account.channel == 'api' and 'timeout' not in step)
-                    declared = {name for rule in step.get('observations', []) for name in rule['equals']}
-                    require({'api_ok', 'command_ok', 'business_ok'} <= declared)
+                    if step.get('observations'):
+                        declared = {name for rule in step.get('observations', []) for name in rule['equals']}
+                        require({'api_ok', 'command_ok', 'business_ok'} <= declared)
                 self._rows[row] = item, step, account
         require(self._rows)
 
