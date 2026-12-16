@@ -39,6 +39,46 @@ def _measure(result, data, target):
     return dict(result, available=True, file=file, ok=all(file[k] == target[k] for k in file))
 
 
+def _download(service, result, cfg):
+    # The FTP account is generated solely for this unprivileged local test service.
+    root = _approved_root(cfg)
+    if not root:
+        return result
+    base = root / "downloads"
+    protocol = service["proto"]
+    paths = [base, base / "downloads.json"]
+    if protocol == "ftp":
+        paths.append(base / "reader.netrc")
+    for path in paths:
+        info = path.lstat()
+        if (not (stat.S_ISDIR if path == base else stat.S_ISREG)(info.st_mode)
+                or info.st_uid != os.geteuid() or info.st_mode & 0o077):
+            return result
+    fixture = json.loads((base / "downloads.json").read_bytes())
+    target = service["file"]
+    endpoint = fixture[protocol]
+    if (service["host"] != fixture["host"] or service["ip"] != fixture["bind"] or
+            service["port"] != endpoint["port"] or service.get("auth_ref") != endpoint.get("auth_ref") or
+            target["path"] != endpoint["path"] or target["bytes"] > 1024 * 1024):
+        return result
+    args = ["/usr/bin/curl", "-q", "--silent", "--noproxy", "*", "--max-time", "12", "--proto", "=" + protocol,
+            "--max-filesize", "1048576"]
+    if protocol == "ftp":
+        args += ["--ftp-skip-pasv-ip", "--netrc-file", str(base / "reader.netrc")]
+    args.append("%s://%s:%d%s" % (protocol, service["ip"], service["port"], target["path"]))
+    transfer = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              env={"PATH": "/usr/bin:/bin", "HOME": str(base)}, timeout=16, check=False)
+    if transfer.returncode == 67 and protocol == "ftp":
+        return dict(result, available=True, authenticated=False, ok=False)
+    if transfer.returncode == 68 and protocol == "tftp":
+        return dict(result, available=True, status=404, ok=False)
+    if transfer.returncode:
+        return result
+    if protocol == "ftp":
+        result["authenticated"] = True
+    return _measure(result, transfer.stdout, target)
+
+
 def _sample(service, result, cfg):
     base = _approved_root(cfg)
     if base is None:
@@ -191,6 +231,8 @@ def read_service(service: dict[str, Any], authorize=None, *, cfg=None, device_pr
     try:
         if protocol == "telnet":
             return _telnet(service, result)
+        if protocol in ("ftp", "tftp"):
+            return _download(service, result, cfg)
         if protocol == "file" and "device_index" in service:
             return _device_file(service, result, cfg, device_probe)
         if protocol in ("file", "scp", "sftp"):
