@@ -198,6 +198,7 @@ class Session:
                 observed = observation['facts']
                 observed.pop('flow_sha256',None)
                 observed.pop('flow_found',None)
+                observed.pop('capture_stopped',None)
                 observed.update(traffic)
         return result
 

@@ -18,6 +18,7 @@ import socket
 import socketserver
 import stat
 import threading
+import time
 from http.server import BaseHTTPRequestHandler
 
 import paramiko
@@ -119,13 +120,20 @@ class Telnet(socketserver.BaseRequestHandler):
                 return
 
 
-def http_handler(files):
+def http_handler(files, capture=None):
     class Samples(BaseHTTPRequestHandler):
+        def setup(self):
+            self.accepted = time.monotonic_ns()
+            super().setup()
+
         def log_message(self, *args):
             return
 
         def serve_file(self, body):
             payload = files.get(self.path)
+            if capture is not None and body and payload is not None:
+                from accepted_connection import observe
+                observe(capture, self.connection, self.path, self.accepted)
             self.send_response(200 if payload is not None else 404)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Length", str(len(payload) if payload is not None else 0))
@@ -258,7 +266,16 @@ def serve(base, cfg):
     if "http" in cfg:
         entries = {p: data[p] for p in cfg["http_paths"]}
         entries["/health"] = b"ready\n"
-        hosts.append(Access(ip, cfg["http"], clients, http_handler(entries)))
+        capture = None
+        if cfg.get("capture_syn") is True:
+            capture = base / "connection-readings"
+            capture.mkdir(mode=0o700, exist_ok=True)
+            private_directory(capture)
+        server = Access(ip, cfg["http"], clients, http_handler(entries,capture))
+        if capture:
+            from accepted_connection import enable
+            enable(server.socket)
+        hosts.append(server)
     for host in hosts[1:]:
         threading.Thread(target=host.serve_forever, daemon=True).start()
     hosts[0].serve_forever()

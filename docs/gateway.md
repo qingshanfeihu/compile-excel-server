@@ -98,6 +98,8 @@ sudo systemctl daemon-reload && sudo systemctl enable --now cexg
 
 0.6.5 可用 `deploy/sample_downloads.py` 在私有测试网段提供两个只读样本。配置文件为 `bed.sample_directory` 下的 `downloads/downloads.json`。其中 `bind`、`host` 和 `clients` 分别指定监听地址、设备名和允许的源地址。`ftp` 和 `tftp` 各指定 `port`、`path`、`bytes` 和 `sha256`，FTP 另需 `auth_ref`。样本文件就在该目录内，每个协议一个文件，最多 1 MiB。用受限用户和仅限所有者的目录执行 `initialize` 生成该服务独占的 FTP 测试账号，再以相同目录执行 `serve`。该账号只用于这份样本。服务拒绝写入、列目录和主动 FTP 连接。网关按应用协议登记服务，分别校验从网络取回的内容。网关读到样本只证明测试端点的状态。
 
+0.6.7 的只读样本服务可选择 `capture_syn`。将 `accepted_connection.py` 随 `transfer_fixture.py` 安装。Linux 下从接受连接的套接字读取内核保存的首个 SYN 报头，参见 [Linux TCP 接口](https://github.com/torvalds/linux/blob/master/include/uapi/linux/tcp.h)。运行器和服务共用仅限所有者的 `connection-readings` 目录。只记录登记的源地址、目的地址、端口、下载路径和时间范围内的连接。按调用标识、行号、地址和端口核对唯一报头。采集结束先撤销本次登记，再核对文件。缺少报头或对应多条连接时保留未知。首包不能证明完整传输，也不能单独证明 NAT 之前的地址。
+
 0.6.6 的 `framework.pin_device_keys` 默认为 `false`。启用后每个设备序号在状态目录有独立的 SSH 主机公钥文件。首次连接沿用现场首次信任的做法，认证成功后留下公钥。之后地址或公钥变化时终止连接。管理员可预先写入独立确认的主机公钥。认证拒绝在状态目录留下 `device-login-refused`，管理员核实设备、公钥和账号登记后才可移除。网关重启不清除此记录。
 
 0.6.4 读取设备本机文件时保持登记请求不变，设备端的读取仍受现场权限和协议支持限制。接收端最多读取 8192 字节的完整回显，超出后标记为截断。可核对的终端回执包含命令和响应的摘要。逐行摘要不能代替整份响应的核验。

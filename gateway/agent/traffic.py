@@ -51,6 +51,8 @@ def capture_request(provider, *, item, row, correlation, device, expected_flow=N
             if saved.correlation != correlation or saved.item != item or saved.row != row:
                 raise ValueError('抓包与本次调用不符')
             stored = provider.record_capture(saved)
+            if stored is True and getattr(saved, 'stopped', None) is True:
+                facts['capture_stopped'] = True
             if expected_flow is not None and stored is True and saved.complete is True:
                 matched = [p for p in saved.packets if target.matches(p)]
                 facts['flow_found'] = bool(matched)
