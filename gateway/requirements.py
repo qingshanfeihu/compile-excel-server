@@ -1,6 +1,7 @@
 """Read only operator-registered services. No workbook controls an endpoint or login."""
 from __future__ import annotations
 
+import ftplib
 import hashlib
 import json
 import http.client
@@ -8,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import ssl
 import stat
 import subprocess
 from typing import Any
@@ -37,6 +39,89 @@ def _approved_root(cfg):
 def _measure(result, data, target):
     file = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
     return dict(result, available=True, file=file, ok=all(file[k] == target[k] for k in file))
+
+
+def _site_ca(service, result, cfg):
+    root = _approved_root(cfg)
+    if root is None or not service.get("tls_ca_sha256"):
+        return None
+    directory = root / "tls" / result["binding_sha256"]
+    ca = directory / "ca.pem"
+    for path in (directory.parent, directory, ca):
+        info = path.lstat()
+        if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            return None
+        if path == ca:
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 1024 * 1024:
+                return None
+        elif not stat.S_ISDIR(info.st_mode):
+            return None
+    return ca if hashlib.sha256(ca.read_bytes()).hexdigest() == service["tls_ca_sha256"] else None
+
+
+class _ImplicitTLS(ftplib.FTP_TLS):
+    """A passive data transfer must use the verified control peer."""
+
+    def makepasv(self):
+        return ftplib.parse229(self.sendcmd("EPSV"), self.sock.getpeername())
+
+
+def _ftps(service, result, cfg):
+    # The registration owns a private trust root and one test account for this exact endpoint.
+    ca = _site_ca(service, result, cfg)
+    target = service["file"]
+    if ca is None or target["bytes"] > 1024 * 1024 or not service.get("auth_ref"):
+        return result
+    login = ca.parent / "reader.netrc"
+    info = login.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 4096
+            or info.st_uid != os.geteuid() or info.st_mode & 0o077):
+        return result
+    # Accept only the single-machine form produced for the test service. No default or second account.
+    entry = login.read_bytes().split()
+    if (len(entry) != 6 or entry[:3] != [b"machine", service["ip"].encode("ascii"), b"login"]
+            or entry[4] != b"password" or not all(re.fullmatch(rb"[a-zA-Z0-9_.-]{1,192}", entry[i]) for i in (3, 5))):
+        return result
+    address = service["ip"]
+    context = ssl.create_default_context(cafile=str(ca))
+    client = _ImplicitTLS(timeout=8, context=context)
+    data = bytearray()
+
+    def receive(chunk):
+        if len(data) + len(chunk) > target["bytes"]:
+            result.update(ok=False, bytes_at_least=len(data) + len(chunk))
+            raise ValueError("sample exceeds its registered length")
+        data.extend(chunk)
+
+    try:
+        with socket.create_connection((address, service["port"]), timeout=8) as raw:
+            client.host, client.port, client.af = address, service["port"], raw.family
+            client.sock = context.wrap_socket(raw, server_hostname=address)
+            client.file = client.sock.makefile("r", encoding="ascii")
+            if client.getresp()[:3] != "220":
+                return result
+            result["available"] = True
+            # A public listener accepting USER without a challenge has not checked this account.
+            if client.sendcmd("USER " + entry[3].decode("ascii"))[:3] != "331":
+                return result
+            if client.sendcmd("PASS " + entry[5].decode("ascii"))[:3] != "230":
+                return result
+            result["authenticated"] = True
+            if service.get("clear_data") is True:
+                client.voidcmd("PBSZ 0")
+                client.prot_c()
+            else:
+                client.prot_p()
+            reply = client.retrbinary("RETR " + target["path"], receive)
+            return _measure(result, data, target) if reply[:3] == "226" else result
+    except ftplib.error_perm as error:
+        if str(error)[:3] == "530" and not result.get("authenticated"):
+            return dict(result, available=True, authenticated=False, ok=False)
+        return result
+    except (ftplib.Error, EOFError):
+        return result
+    finally:
+        client.close()
 
 
 def _download(service, result, cfg):
@@ -233,6 +318,8 @@ def read_service(service: dict[str, Any], authorize=None, *, cfg=None, device_pr
             return _telnet(service, result)
         if protocol in ("ftp", "tftp"):
             return _download(service, result, cfg)
+        if protocol == "ftps":
+            return _ftps(service, result, cfg)
         if protocol == "file" and "device_index" in service:
             return _device_file(service, result, cfg, device_probe)
         if protocol in ("file", "scp", "sftp"):
@@ -247,8 +334,15 @@ def read_service(service: dict[str, Any], authorize=None, *, cfg=None, device_pr
             if authorize is None or protocol != "https":
                 return result
             headers["Authorization"] = authorize(service["auth_ref"])
-        client = http.client.HTTPSConnection if protocol == "https" else http.client.HTTPConnection
-        connection = client(service["ip"], service["port"], timeout=10)
+        if protocol == "https" and "tls_ca_sha256" in service:
+            ca = _site_ca(service, result, cfg)
+            if ca is None:
+                return result
+            context = ssl.create_default_context(cafile=str(ca))
+            connection = http.client.HTTPSConnection(service["ip"], service["port"], timeout=10, context=context)
+        else:
+            client = http.client.HTTPSConnection if protocol == "https" else http.client.HTTPConnection
+            connection = client(service["ip"], service["port"], timeout=10)
         connection.request("GET" if target else "HEAD", target["path"] if target else service.get("probe_path", "/"), headers=headers)
         response = connection.getresponse()
         result.update(available=True, status=response.status)

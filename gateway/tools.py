@@ -949,7 +949,7 @@ class Gateway:
         framework.device_section(framework.read_conf(self.cfg), self.cfg.build, self.cfg.device_section)
         cache = self.cfg.state_dir / "bed_topology.json"
         # 常驻服务清单来自网关配置，不进探测缓存：改了配置下一次调用就看得到
-        services = {"services": [{k:v for k,v in item.items() if k not in ("auth_ref", "device_index")} for item in self.cfg.bed_services]}
+        services = {"services": [{k:v for k,v in item.items() if k not in ("auth_ref", "device_index", "tls_ca_sha256", "clear_data")} for item in self.cfg.bed_services]}
         if not args.get("refresh") and self._topology_lease == lease["lease_id"]:
             try:
                 return {**json.loads(cache.read_text(encoding="utf-8")), **services}

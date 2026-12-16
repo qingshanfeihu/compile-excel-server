@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 _SAFE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-SERVICE_PROTOS = ("http", "https", "tcp", "udp", "dns", "telnet", "scp", "sftp", "file", "ftp", "tftp")
+SERVICE_PROTOS = ("http", "https", "tcp", "udp", "dns", "telnet", "scp", "sftp", "file", "ftp", "tftp", "ftps")
 
 
 class ConfigError(ValueError):
@@ -125,7 +125,8 @@ def _services(raw: Any) -> tuple[dict[str, Any], ...]:
     out = []
     for index, item in enumerate(raw):
         where = f"bed.services[{index}]"
-        unknown = set(item) - {"host", "ip", "proto", "port", "note", "name", "file", "auth_ref", "device_index", "probe_path"}
+        unknown = set(item) - {"host", "ip", "proto", "port", "note", "name", "file", "auth_ref", "device_index", "probe_path",
+                               "tls_ca_sha256", "clear_data"}
         if unknown:
             raise ConfigError(f"{where} 有未知字段：{', '.join(sorted(unknown))}")
         host = _safe(item.get("host"), f"{where}.host")
@@ -155,6 +156,16 @@ def _services(raw: Any) -> tuple[dict[str, Any], ...]:
             if proto != "file" or type(item["device_index"]) is not int or item["device_index"] < 0:
                 raise ConfigError(f"{where}.device_index 只可用于设备本机文件，须为非负整数")
             service["device_index"] = item["device_index"]
+        if "tls_ca_sha256" in item:
+            pin = item["tls_ca_sha256"]
+            if (proto not in ("https", "ftps") or "name" not in service or "file" not in item
+                    or not isinstance(pin, str) or not re.fullmatch("[a-f0-9]{64}", pin)):
+                raise ConfigError(f"{where}.tls_ca_sha256 仅用于已登记文件的 HTTPS 和 FTPS 服务，须为 64 位小写十六进制摘要")
+            service["tls_ca_sha256"] = pin
+        if "clear_data" in item:
+            if proto != "ftps" or type(item["clear_data"]) is not bool:
+                raise ConfigError(f"{where}.clear_data 只适用于 FTPS，允许 true 或 false")
+            service["clear_data"] = item["clear_data"]
         if "probe_path" in item:
             path = item["probe_path"]
             if (proto not in ("https", "http") or "name" not in service or "file" in item or
@@ -164,16 +175,16 @@ def _services(raw: Any) -> tuple[dict[str, Any], ...]:
             service["probe_path"] = path
         if proto == "tftp" and "file" not in item:
             raise ConfigError(f"{where}.proto={proto!r} 需要登记 file")
-        if proto in ("scp", "sftp", "ftp") and not ("auth_ref" in item and "file" in item):
+        if proto in ("scp", "sftp", "ftp", "ftps") and not ("auth_ref" in item and "file" in item):
             raise ConfigError(f"{where}.proto={proto!r} 需要文件 file 和本地认证引用 auth_ref")
         if "auth_ref" in item:
-            if ("name" not in service or proto not in ("https", "scp", "sftp", "ftp") or
+            if ("name" not in service or proto not in ("https", "scp", "sftp", "ftp", "ftps") or
                     not re.fullmatch(r"vault:[a-zA-Z0-9_.-]{1,100}", str(item["auth_ref"]))):
-                raise ConfigError(f"{where}.auth_ref 只接受已命名的 HTTPS、SCP、SFTP 或 FTP 服务的本地凭据引用")
+                raise ConfigError(f"{where}.auth_ref 只接受已命名的 HTTPS、SCP、SFTP、FTP 或 FTPS 服务的本地凭据引用")
             service["auth_ref"] = item["auth_ref"]
         if "file" in item:
             file = item["file"]
-            if ("name" not in service or proto not in ("http", "https", "file", "scp", "sftp", "tftp", "ftp") or not isinstance(file, dict)
+            if ("name" not in service or proto not in ("http", "https", "file", "scp", "sftp", "tftp", "ftp", "ftps") or not isinstance(file, dict)
                     or set(file) != {"path", "bytes", "sha256"} or not isinstance(file["path"], str)
                     or not re.fullmatch(r"/[A-Za-z0-9_./~-]{1,511}", file["path"])
                     or ".." in file["path"].split("/") or file["path"].startswith("//")
