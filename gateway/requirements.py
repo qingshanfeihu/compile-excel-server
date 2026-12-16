@@ -302,7 +302,22 @@ def _device_file(service, result, cfg, probe):
     return dict(result, available=True, file=file, ok=True)
 
 
-def read_service(service: dict[str, Any], authorize=None, *, cfg=None, device_probe=None) -> dict[str, Any]:
+def valid_upstream_target(service: dict[str, Any], target: dict[str, Any] | None) -> bool:
+    if (not isinstance(target, dict) or not target.get("name")
+            or target.get("name") == service.get("name")
+            or target.get("provisioned_in_task") is True):
+        return False
+    if "file" in service:
+        upstream_file = target.get("file")
+        if (not isinstance(upstream_file, dict)
+                or upstream_file.get("bytes") != service["file"].get("bytes")
+                or upstream_file.get("sha256") != service["file"].get("sha256")):
+            return False
+    return True
+
+
+def read_service(service: dict[str, Any], authorize=None, *, cfg=None, device_probe=None,
+                 upstream_reader=None) -> dict[str, Any]:
     # Do not follow redirects or repeat an authentication attempt. The endpoint, file and
     # optional credential reference come from the local bed configuration, never the caller.
     binding = [service["host"], service["ip"], service["port"], service["proto"],
@@ -310,6 +325,22 @@ def read_service(service: dict[str, Any], authorize=None, *, cfg=None, device_pr
     encoded = json.dumps(binding,ensure_ascii=False,separators=(",", ":")).encode("utf-8")
     result = {"name": service["name"], "available": None, "ok": None,
               "binding_sha256": hashlib.sha256(encoded).hexdigest()}
+    if service.get("provisioned_in_task") is True:
+        result["provisioned_in_task"] = True
+        upstream_name = service.get("upstream")
+        if not isinstance(upstream_name, str) or not upstream_name or upstream_name == service.get("name"):
+            return result
+        if upstream_reader is not None:
+            upstream_reading = upstream_reader(upstream_name)
+        else:
+            bed_services = getattr(cfg, "bed_services", ()) if cfg is not None else ()
+            target_service = next((s for s in bed_services if isinstance(s, dict) and s.get("name") == upstream_name), None)
+            if not valid_upstream_target(service, target_service):
+                return result
+            upstream_reading = read_service(target_service, authorize, cfg=cfg, device_probe=device_probe)
+        if isinstance(upstream_reading, dict):
+            result["upstream"] = upstream_reading
+        return result
     protocol = service["proto"]
     target = service.get("file")
     connection = None

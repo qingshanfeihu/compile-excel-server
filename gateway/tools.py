@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import copy
 import json
 import hashlib
 import fcntl
@@ -22,7 +23,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import console, framework, gates
-from .requirements import read_service
+from .requirements import read_service, valid_upstream_target
 from .audit_chain import AuditChain
 from .auth import Caller, StaticSecretAuth  # noqa: F401 — Caller 在这里再导出，service 与测试从这里取
 from .config import GatewayConfig
@@ -38,6 +39,48 @@ _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 # 这类能接第二条命令、重定向写文件或在设备 shell 里展开的字符
 _PROBE_RE = re.compile(r"^(?:show|get)(?: +[A-Za-z0-9_.,:/@%+=*\"'-]+)* *$", re.IGNORECASE)
 _PROBE_MAX = 200
+_HEX64_RE = re.compile(r"^[a-f0-9]{64}$")
+_SRC_HEX64_RE = re.compile(r"^src:[a-f0-9]{64}$")
+_SERVICE_NAME_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
+
+
+def _service_ready_for_dispatch(reading: dict[str, Any]) -> bool:
+    """Return whether a service reading satisfies dispatch readiness without rewriting raw probe facts."""
+    if not isinstance(reading, dict) or reading.get("registered") is False:
+        return False
+    binding = reading.get("binding_sha256")
+    if not isinstance(binding, str) or not _HEX64_RE.fullmatch(binding):
+        return False
+    if reading.get("provisioned_in_task") is True:
+        if reading.get("ok") is not None or reading.get("available") is not None:
+            return False
+        upstream = reading.get("upstream")
+        if (not isinstance(upstream, dict) or upstream.get("registered") is False
+                or upstream.get("provisioned_in_task") is True):
+            return False
+        if "name" in reading and upstream.get("name") == reading.get("name"):
+            return False
+        up_binding = upstream.get("binding_sha256")
+        return (upstream.get("ok") is True and upstream.get("available") is True
+                and isinstance(up_binding, str) and bool(_HEX64_RE.fullmatch(up_binding)))
+    if reading.get("ok") is True and reading.get("available") is True:
+        return True
+    if reading.get("ok") is False and reading.get("available") is False:
+        rejection = reading.get("client_rejection")
+        if not isinstance(rejection, dict):
+            return False
+        resp_sha = rejection.get("response_sha256")
+        source = rejection.get("source")
+        apps = rejection.get("applications")
+        if (not isinstance(resp_sha, str) or not _HEX64_RE.fullmatch(resp_sha)
+                or ("response_sha256" in reading and reading.get("response_sha256") != resp_sha)
+                or not isinstance(source, str) or not _SRC_HEX64_RE.fullmatch(source)
+                or not isinstance(apps, list) or not 1 <= len(apps) <= 32
+                or any(not isinstance(p, str) or not _SERVICE_NAME_RE.fullmatch(p) for p in apps)
+                or len(set(apps)) != len(apps)):
+            return False
+        return True
+    return False
 
 
 class ToolError(RuntimeError):
@@ -565,22 +608,37 @@ class Gateway:
             self._check_device_login()
         return reply
 
+    def _read_one_service(self, name: str, registered: dict[str, dict[str, Any]],
+                          cache: dict[str, dict[str, Any]], *, allow_provisioned: bool = True) -> dict[str, Any]:
+        if name in cache:
+            return copy.deepcopy(cache[name])
+        service = registered.get(name)
+        if service is None:
+            reading: dict[str, Any] = {"name": name, "registered": False, "ok": False}
+        elif not allow_provisioned and service.get("provisioned_in_task") is True:
+            reading = {"name": name, "available": None, "ok": None}
+        elif service.get("auth_ref") in self._blocked_service_auth:
+            reading = {"name": name, "available": None, "ok": None}
+        else:
+            def read_upstream(upstream_name: str) -> dict[str, Any] | None:
+                target = registered.get(upstream_name)
+                if not valid_upstream_target(service, target):
+                    return None
+                return self._read_one_service(upstream_name, registered, cache, allow_provisioned=False)
+
+            reading = read_service(
+                service, self._service_authorization, cfg=self.cfg, device_probe=self._device_probe,
+                upstream_reader=read_upstream if service.get("provisioned_in_task") is True else None,
+            )
+            if reading.get("authenticated") is False and "auth_ref" in service:
+                self._blocked_service_auth.add(service["auth_ref"])
+        cache[name] = copy.deepcopy(reading)
+        return reading
+
     def _read_services(self, names):
         registered = {s["name"]: s for s in self.cfg.bed_services if "name" in s}
-        result = []
-        for name in names:
-            service = registered.get(name)
-            if service is None:
-                result.append({"name": name, "registered": False, "ok": False})
-            elif service.get("auth_ref") in self._blocked_service_auth:
-                result.append({"name": name, "available": None, "ok": None})
-            else:
-                reading = read_service(service, self._service_authorization, cfg=self.cfg,
-                                       device_probe=self._device_probe)
-                if reading.get("authenticated") is False and "auth_ref" in service:
-                    self._blocked_service_auth.add(service["auth_ref"])
-                result.append(reading)
-        return result
+        cache: dict[str, dict[str, Any]] = {}
+        return [self._read_one_service(name, registered, cache) for name in names]
 
     def env_prepare(self, caller: Caller, args: dict[str, Any]) -> dict[str, Any]:
         # 客户端按哪个构建编的用例：与设备自述的构建不符就不 ready（老客户端不带，照查但注明没核对）。床上装的构建
@@ -691,7 +749,7 @@ class Gateway:
                     raise ToolError("bed busy: a run is in progress")
                 readings = self._read_services(resources)
             for reading in readings:
-                add("service", reading["ok"] is True, reading["name"])
+                add("service", _service_ready_for_dispatch(reading), reading["name"])
         out = {"ready": all(c["ok"] for c in checks), "checks": checks, "device_builds": builds,
                **({"services": readings} if resources else {}),
                "build_checked": build_checked, "device_count": len(ips),
@@ -949,7 +1007,7 @@ class Gateway:
         framework.device_section(framework.read_conf(self.cfg), self.cfg.build, self.cfg.device_section)
         cache = self.cfg.state_dir / "bed_topology.json"
         # 常驻服务清单来自网关配置，不进探测缓存：改了配置下一次调用就看得到
-        services = {"services": [{k:v for k,v in item.items() if k not in ("auth_ref", "device_index", "tls_ca_sha256", "clear_data")} for item in self.cfg.bed_services]}
+        services = {"services": [{k:v for k,v in item.items() if k not in ("auth_ref", "device_index", "tls_ca_sha256", "clear_data", "provisioned_in_task", "upstream")} for item in self.cfg.bed_services]}
         if not args.get("refresh") and self._topology_lease == lease["lease_id"]:
             try:
                 return {**json.loads(cache.read_text(encoding="utf-8")), **services}

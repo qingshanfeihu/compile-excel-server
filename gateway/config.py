@@ -126,7 +126,7 @@ def _services(raw: Any) -> tuple[dict[str, Any], ...]:
     for index, item in enumerate(raw):
         where = f"bed.services[{index}]"
         unknown = set(item) - {"host", "ip", "proto", "port", "note", "name", "file", "auth_ref", "device_index", "probe_path",
-                               "tls_ca_sha256", "clear_data"}
+                               "tls_ca_sha256", "clear_data", "provisioned_in_task", "upstream"}
         if unknown:
             raise ConfigError(f"{where} 有未知字段：{', '.join(sorted(unknown))}")
         host = _safe(item.get("host"), f"{where}.host")
@@ -192,7 +192,43 @@ def _services(raw: Any) -> tuple[dict[str, Any], ...]:
                     or not re.fullmatch("[a-f0-9]{64}", str(file["sha256"]))):
                 raise ConfigError(f"{where}.file 需要命名服务、文件路径、字节数和 SHA-256")
             service["file"] = dict(file)
+        if "provisioned_in_task" in item:
+            if type(item["provisioned_in_task"]) is not bool:
+                raise ConfigError(f"{where}.provisioned_in_task 只接受 true 或 false")
+            if item["provisioned_in_task"] and "name" not in service:
+                raise ConfigError(f"{where}.provisioned_in_task 仅可用于已命名的服务")
+            service["provisioned_in_task"] = item["provisioned_in_task"]
+        if "upstream" in item:
+            upstream = item["upstream"]
+            if not isinstance(upstream, str):
+                raise ConfigError(f"{where}.upstream 必须是字符串")
+            if not service.get("provisioned_in_task"):
+                raise ConfigError(f"{where}.upstream 仅可用于 provisioned_in_task = true 的服务")
+            if not re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", upstream):
+                raise ConfigError(f"{where}.upstream 必须是非空的已登记服务名")
+            service["upstream"] = upstream
+        if service.get("provisioned_in_task") and "upstream" not in service:
+            raise ConfigError(f"{where}.provisioned_in_task = true 须指定非空的 upstream")
         out.append(service)
+    by_name = {s["name"]: s for s in out if "name" in s}
+    for index, service in enumerate(out):
+        if not service.get("provisioned_in_task"):
+            continue
+        where = f"bed.services[{index}]"
+        upstream_name = service["upstream"]
+        if upstream_name == service["name"]:
+            raise ConfigError(f"{where}.upstream 不能指向服务自身：{upstream_name!r}")
+        target = by_name.get(upstream_name)
+        if target is None:
+            raise ConfigError(f"{where}.upstream 指向未登记的服务：{upstream_name!r}")
+        if target.get("provisioned_in_task"):
+            raise ConfigError(f"{where}.upstream 不能指向另一个 provisioned_in_task 服务：{upstream_name!r}")
+        if "file" in service:
+            upstream_file = target.get("file")
+            if (not isinstance(upstream_file, dict)
+                    or upstream_file["bytes"] != service["file"]["bytes"]
+                    or upstream_file["sha256"] != service["file"]["sha256"]):
+                raise ConfigError(f"{where}.upstream 须登记与本服务字节数和 SHA-256 一致的 file")
     return tuple(out)
 
 
