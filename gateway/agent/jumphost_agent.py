@@ -122,15 +122,25 @@ class _CsiView(object):
         self.pending = []
 
     def feed(self, text):
+        if self.phase == "text" and "\x1b" not in text:
+            return text
         out = []
-        for char in text:
+        idx = 0
+        length = len(text)
+        while idx < length:
             if self.phase == "text":
-                if char == "\x1b":
-                    self.pending = [char]
-                    self.phase = "escape"
-                else:
-                    out.append(char)
+                esc = text.find("\x1b", idx)
+                if esc < 0:
+                    out.append(text[idx:])
+                    break
+                if esc > idx:
+                    out.append(text[idx:esc])
+                self.pending = ["\x1b"]
+                self.phase = "escape"
+                idx = esc + 1
                 continue
+            char = text[idx]
+            idx += 1
             if self.phase == "escape" and char == "[":
                 self.pending.append(char)
                 self.phase = "parameter"
@@ -164,6 +174,42 @@ class _CsiView(object):
         return remaining
 
 
+_TAIL_KEEP = 8192
+_TAIL_COMPACT = 16384
+
+
+def _compact_tail(prefix_chunks, tail):
+    """Move older output into prefix_chunks, keeping a bounded trailing window."""
+    if len(tail) <= _TAIL_COMPACT:
+        return tail
+    min_cut = len(tail) - _TAIL_KEEP
+    nl = tail.find("\n", min_cut)
+    if nl >= 0:
+        cut = nl + 1
+    else:
+        cr = tail.find("\r", min_cut)
+        cut = cr + 1 if cr >= 0 else min_cut
+    prefix_chunks.append(tail[:cut])
+    return tail[cut:]
+
+
+def _search_window(prefix_chunks, tail):
+    """Return (window, lead) preserving line-start anchor semantics on tail."""
+    if not prefix_chunks:
+        return tail, 0
+    if prefix_chunks[-1][-1] in ("\r", "\n"):
+        return "\n" + tail, 1
+    return "\x00" + tail, 1
+
+
+def _join_output(prefix_chunks, tail):
+    if not prefix_chunks:
+        return tail
+    if tail:
+        prefix_chunks.append(tail)
+    return "".join(prefix_chunks)
+
+
 def _erase_forms(drawn):
     """What a pager may send to wipe its prompt before the next page, longest first.
 
@@ -185,7 +231,8 @@ def read_until_prompt(chan, prompt, timeout, quiet=None, raw=None, raw_bytes=Non
     erase_pending = ""
     erase_expected = False
     awaiting_page = False
-    buf = ""
+    prefix_chunks = []
+    tail_buf = ""
     end = time.monotonic() + timeout
     received = 0
     seen_at = None
@@ -222,33 +269,37 @@ def read_until_prompt(chan, prompt, timeout, quiet=None, raw=None, raw_bytes=Non
                     erase_expected = False
             if text:
                 awaiting_page = False
-            buf += text
-            marker = _PAGER_LINE.search(buf)
+                tail_buf = _compact_tail(prefix_chunks, tail_buf + text)
+            window, lead = _search_window(prefix_chunks, tail_buf)
+            marker = _PAGER_LINE.search(window)
             if marker:
                 erase_forms = _erase_forms(marker.group(1).strip("\b"))
-                buf = buf[:marker.start(1)]
+                tail_buf = tail_buf[:marker.start(1) - lead]
                 chan.send(" ")
                 erase_expected = True
                 awaiting_page = True
                 seen_at = None
                 continue
-            ready = not decoder.getstate()[0] and not view.pending and not awaiting_page and prompt.search(buf)
+            ready = not decoder.getstate()[0] and not view.pending and not awaiting_page and prompt.search(window)
             seen_at = time.monotonic() if ready else None
             continue
         if seen_at is not None and time.monotonic() - seen_at >= quiet:
-            return buf, True
+            return _join_output(prefix_chunks, tail_buf), True
         if getattr(chan, "closed", False):
             eof = True
             break
         time.sleep(0.05)
     incomplete_utf8 = bool(decoder.getstate()[0])
-    tail = decoder.decode(b"", final=True)
+    final_text = decoder.decode(b"", final=True)
     if raw is not None:
-        raw.append(tail)
+        raw.append(final_text)
     incomplete_csi = bool(view.pending)
-    buf += erase_pending + view.feed(tail) + view.finish()
-    complete = eof and not incomplete_utf8 and not incomplete_csi and not awaiting_page and bool(prompt.search(buf))
-    return buf, complete
+    extra = erase_pending + view.feed(final_text) + view.finish()
+    if extra:
+        tail_buf = _compact_tail(prefix_chunks, tail_buf + extra)
+    window, _ = _search_window(prefix_chunks, tail_buf)
+    complete = eof and not incomplete_utf8 and not incomplete_csi and not awaiting_page and bool(prompt.search(window))
+    return _join_output(prefix_chunks, tail_buf), complete
 
 
 def _probe_wire_capture(chunks):

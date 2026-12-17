@@ -7,6 +7,7 @@ import json
 import netrc
 import os
 from pathlib import Path
+import queue
 import re
 import secrets
 import socket
@@ -86,36 +87,155 @@ class Restricted:
         pass
 
 
-class DatagramServer(Restricted, socketserver.ThreadingUDPServer):
-    pass
-
-
 class ControlServer(Restricted, socketserver.ThreadingTCPServer):
     allow_reuse_address = True
 
 
-class Tftp(socketserver.BaseRequestHandler):
-    def handle(self):
-        request, _ = self.request
-        if request[:2] != b"\0\1" or not request.endswith(b"\0") or len(request) > 512:
-            return
-        words = request[2:-1].split(b"\0")
-        if len(words) < 2 or words[1].lower() != b"octet":
-            return
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as data:
-            data.bind((self.server.server_address[0], 0))
-            data.settimeout(3)
-            data.connect(self.client_address)
-            route = self.server.route
-            if words[0] not in (route, route[1:]):
-                data.send(b"\0\5\0\1absent\0")
+class TftpServer:
+    """Thread-safe single-port UDP TFTP multiplexer replying from its bound socket."""
+
+    timeout = 3.0
+    max_retransmits = 2
+    queue_limit = 16
+
+    def __init__(self, bind, clients, setting):
+        self.clients = clients
+        self.slots = threading.BoundedSemaphore(8)
+        port, self.route, self.payload = setting
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            self.socket.bind((bind, port))
+        except Exception:
+            self.socket.close()
+            raise
+        self.server_address = self.socket.getsockname()
+        self.sessions = {}
+        self._sessions_lock = threading.Lock()
+        self._send_lock = threading.Lock()
+        self._stop = threading.Event()
+        self._done = threading.Event()
+        self._done.set()
+
+    def _send(self, datagram, client_address):
+        with self._send_lock:
+            self.socket.sendto(datagram, client_address)
+
+    def _serve_session(self, client_address, filename, inbox):
+        try:
+            if filename not in (self.route, self.route[1:]):
+                self._send(b"\x00\x05\x00\x01absent\x00", client_address)
                 return
             # Decline optional extensions by sending the first ordinary DATA block.
-            for index in range(0, len(self.server.payload) + 1, 512):
-                counter = struct.pack("!H", index // 512 + 1)
-                data.send(b"\0\3" + counter + self.server.payload[index:index + 512])
-                if data.recv(5) != b"\0\4" + counter:
+            for index in range(0, len(self.payload) + 1, 512):
+                if self._stop.is_set():
                     return
+                counter = struct.pack("!H", index // 512 + 1)
+                datagram = b"\x00\x03" + counter + self.payload[index:index + 512]
+                expected_ack = b"\x00\x04" + counter
+                acked = False
+                for _ in range(self.max_retransmits + 1):
+                    if self._stop.is_set():
+                        return
+                    self._send(datagram, client_address)
+                    try:
+                        reply = inbox.get(timeout=self.timeout)
+                    except queue.Empty:
+                        continue
+                    if reply is None or reply[:2] == b"\x00\x05":
+                        return
+                    if reply == expected_ack:
+                        acked = True
+                        break
+                if not acked:
+                    return
+        except OSError:
+            return
+        finally:
+            with self._sessions_lock:
+                if self.sessions.get(client_address) is inbox:
+                    self.sessions.pop(client_address, None)
+            self.slots.release()
+
+    def _dispatch(self, packet, client_address):
+        if client_address[0] not in self.clients:
+            return
+        opcode = packet[:2]
+        if opcode in (b"\x00\x04", b"\x00\x05"):
+            with self._sessions_lock:
+                inbox = self.sessions.get(client_address)
+            if inbox is not None:
+                try:
+                    inbox.put_nowait(packet)
+                except queue.Full:
+                    pass
+            return
+        if opcode != b"\x00\x01" or not packet.endswith(b"\x00") or len(packet) > 512:
+            return
+        words = packet[2:-1].split(b"\x00")
+        if len(words) < 2 or words[1].lower() != b"octet":
+            return
+        with self._sessions_lock:
+            if self._stop.is_set() or client_address in self.sessions:
+                return
+            if not self.slots.acquire(False):
+                return
+            inbox = queue.Queue(maxsize=self.queue_limit)
+            self.sessions[client_address] = inbox
+        try:
+            threading.Thread(
+                target=self._serve_session,
+                args=(client_address, words[0], inbox),
+                daemon=True,
+            ).start()
+        except Exception:
+            with self._sessions_lock:
+                self.sessions.pop(client_address, None)
+            self.slots.release()
+
+    def serve_forever(self, poll_interval=0.2):
+        self._done.clear()
+        try:
+            if self._stop.is_set():
+                return
+            try:
+                self.socket.settimeout(poll_interval)
+            except OSError:
+                if self._stop.is_set():
+                    return
+                raise
+            while not self._stop.is_set():
+                try:
+                    packet, client_address = self.socket.recvfrom(1024)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    if self._stop.is_set():
+                        break
+                    continue
+                self._dispatch(packet, client_address)
+        finally:
+            self._done.set()
+
+    def shutdown(self):
+        self._stop.set()
+        with self._sessions_lock:
+            queues = list(self.sessions.values())
+        for inbox in queues:
+            try:
+                inbox.put_nowait(None)
+            except queue.Full:
+                pass
+        self._done.wait()
+
+    def server_close(self):
+        self._stop.set()
+        self.socket.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.server_close()
 
 
 class Ftp(socketserver.StreamRequestHandler):
@@ -197,7 +317,7 @@ def servers(base):
     ftp = ControlServer(bind, clients, settings["ftp"], Ftp)
     ftp.reader = (account.encode("ascii"), password.encode("ascii"))
     try:
-        return ftp, DatagramServer(bind, clients, settings["tftp"], Tftp)
+        return ftp, TftpServer(bind, clients, settings["tftp"])
     except Exception:
         ftp.server_close()
         raise

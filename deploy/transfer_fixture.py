@@ -21,7 +21,13 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler
 
-import paramiko
+try:
+    import paramiko
+except ImportError:
+    paramiko = None
+
+STREAM_CHUNK_BYTES = 65536
+STREAM_WRITE_TIMEOUT = 15
 
 
 def require(condition):
@@ -140,7 +146,17 @@ def http_handler(files, capture=None):
             self.send_header("Connection", "close")
             self.end_headers()
             if body and payload is not None:
-                self.wfile.write(payload)
+                previous_timeout = self.connection.gettimeout()
+                self.connection.settimeout(STREAM_WRITE_TIMEOUT)
+                try:
+                    with memoryview(payload) as view:
+                        for offset in range(0, len(view), STREAM_CHUNK_BYTES):
+                            self.wfile.write(view[offset:offset + STREAM_CHUNK_BYTES])
+                finally:
+                    try:
+                        self.connection.settimeout(previous_timeout)
+                    except OSError:
+                        pass
 
         def do_GET(self):
             self.serve_file(True)
@@ -236,7 +252,18 @@ def archive_handler(key, account, password, route, payload):
                 channel.sendall(("C0444 %d %s\n" % (len(payload), name)).encode("ascii"))
                 if channel.recv(1) != b"\0":
                     return
-                channel.sendall(payload + b"\0")
+                previous_timeout = channel.gettimeout()
+                channel.settimeout(STREAM_WRITE_TIMEOUT)
+                try:
+                    with memoryview(payload) as view:
+                        for offset in range(0, len(view), STREAM_CHUNK_BYTES):
+                            channel.sendall(view[offset:offset + STREAM_CHUNK_BYTES])
+                    channel.sendall(b"\0")
+                finally:
+                    try:
+                        channel.settimeout(previous_timeout)
+                    except OSError:
+                        pass
                 if channel.recv(1) == b"\0":
                     channel.send_exit_status(0)
                     channel.shutdown_write()

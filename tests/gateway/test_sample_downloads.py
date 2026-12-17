@@ -6,11 +6,12 @@ import json
 from netrc import netrc
 import os
 import socket
+import struct
 from threading import Thread
 from types import SimpleNamespace
 import pytest
 
-from deploy.sample_downloads import initialize, servers
+from deploy.sample_downloads import TftpServer, initialize, servers
 from gateway.config import ConfigError, _services
 from gateway.requirements import read_service
 
@@ -96,8 +97,118 @@ def test_ftp_rejects_upload_listing_and_other_files(downloads):
 
 def test_tftp_does_not_publish_the_other_file(downloads):
     _, _, items = downloads
+    port = items["tftp"]["port"]
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
         client.settimeout(5)
-        client.sendto(b"\0\1ftp.txt\0octet\0", ("127.0.0.1", items["tftp"]["port"]))
-        data, _ = client.recvfrom(1024)
-        assert data[:4] == b"\0\5\0\1"
+        client.sendto(b"\0\1ftp.txt\0octet\0", ("127.0.0.1", port))
+        data, sender = client.recvfrom(1024)
+        assert sender == ("127.0.0.1", port)
+        assert data == b"\0\5\0\1absent\0"
+
+
+def _tftp_get(port, request_bytes, *, stale_ack_once=False):
+    received = bytearray()
+    senders = set()
+    expected_block = 1
+    sent_stale = False
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        client.settimeout(5)
+        client.sendto(request_bytes, ("127.0.0.1", port))
+        while True:
+            packet, sender = client.recvfrom(1024)
+            senders.add(sender)
+            assert packet[:2] == b"\x00\x03", f"unexpected packet: {packet!r}"
+            (block,) = struct.unpack("!H", packet[2:4])
+            if stale_ack_once and not sent_stale and block == 1:
+                sent_stale = True
+                client.sendto(b"\x00\x04\x00\x00", sender)
+                continue
+            assert block == expected_block
+            chunk = packet[4:]
+            received.extend(chunk)
+            client.sendto(b"\x00\x04" + packet[2:4], sender)
+            expected_block += 1
+            if len(chunk) < 512:
+                break
+    return bytes(received), senders
+
+
+def test_tftp_concurrent_single_port_downloads_and_error_cleanup(downloads):
+    base, _, items = downloads
+    port = items["tftp"]["port"]
+    expected = (base / "tftp.txt").read_bytes()
+    requests = [
+        (b"\x00\x01tftp.txt\x00octet\x00", False),
+        (b"\x00\x01/tftp.txt\x00octet\x00", False),
+        (b"\x00\x01tftp.txt\x00octet\x00tsize\x000\x00blksize\x001468\x00", False),
+        (b"\x00\x01tftp.txt\x00OCTET\x00", True),
+        (b"\x00\x01/tftp.txt\x00octet\x00", False),
+        (b"\x00\x01tftp.txt\x00octet\x00", False),
+    ]
+    results = [None] * len(requests)
+    errors = []
+
+    def worker(idx, rrq, stale):
+        try:
+            results[idx] = _tftp_get(port, rrq, stale_ack_once=stale)
+        except Exception as exc:  # pragma: no cover - surfaced below
+            errors.append((idx, exc))
+
+    threads = [Thread(target=worker, args=(i, rrq, stale)) for i, (rrq, stale) in enumerate(requests)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+
+    assert not errors, errors
+    for payload, senders in results:
+        assert payload == expected
+        assert senders == {("127.0.0.1", port)}
+
+    # Client ERROR aborts active session and releases client_address + slot cleanly
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        client.settimeout(0.5)
+        client.sendto(b"\x00\x01tftp.txt\x00octet\x00", ("127.0.0.1", port))
+        first, sender = client.recvfrom(1024)
+        assert sender == ("127.0.0.1", port) and first[:4] == b"\x00\x03\x00\x01"
+        client.sendto(b"\x00\x05\x00\x00abort\x00", sender)
+        # Re-requesting from the same client socket succeeds once ERROR cleanup finishes
+        restarted = bytearray()
+        for attempt in range(5):
+            client.sendto(b"\x00\x01tftp.txt\x00octet\x00", ("127.0.0.1", port))
+            try:
+                pkt, src = client.recvfrom(1024)
+                break
+            except socket.timeout:
+                if attempt == 4:
+                    raise
+        client.settimeout(5)
+        assert src == ("127.0.0.1", port) and pkt[:4] == b"\x00\x03\x00\x01"
+        restarted.extend(pkt[4:])
+        client.sendto(b"\x00\x04\x00\x01", src)
+        for block in (2, 3):
+            pkt, src = client.recvfrom(1024)
+            assert src == ("127.0.0.1", port) and pkt[:4] == b"\x00\x03" + struct.pack("!H", block)
+            restarted.extend(pkt[4:])
+            client.sendto(b"\x00\x04" + struct.pack("!H", block), src)
+        assert bytes(restarted) == expected
+
+
+def test_tftp_drops_disallowed_client_ip():
+    port = free_port(socket.SOCK_DGRAM)
+    server = TftpServer("127.0.0.1", {"192.0.2.99"}, (port, b"/tftp.txt", b"secret-sample"))
+    assert server.server_address == ("127.0.0.1", port)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    with server:
+        thread.start()
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+                client.settimeout(0.3)
+                client.sendto(b"\x00\x01tftp.txt\x00octet\x00", ("127.0.0.1", port))
+                with pytest.raises(socket.timeout):
+                    client.recvfrom(1024)
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+            assert not thread.is_alive()
