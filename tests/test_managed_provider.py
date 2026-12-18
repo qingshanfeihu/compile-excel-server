@@ -89,3 +89,47 @@ class ProviderChecks(unittest.TestCase):
                                    execution_contexts={'item': [bad_obs]})
         with self.assertRaises(Unverified):
             Binding(bad_task, {('Seg0_tmp', 'segment.api'): api_account}, None, None, lambda *a, **k: {})
+
+    def test_cmd_eng_binding_dispatch_receipt_and_restore(self):
+        events = []
+        expected = dict(segment=None, identity='engineer')
+        eng_account = Account(None, 'engineer', 'global.engineer', frozenset(['cmd_eng']), 'enable', 'cli')
+        eng_step = dict(row=5, object='APV_0', context='global.engineer', segment=None, identity='engineer',
+                        method='cmd_eng', channel='cli', timeout=30, command_sha256=digest('show diag'))
+        task = SimpleNamespace(request_id='req-eng', sha256='d' * 64, active=lambda: True,
+                               execution_contexts={'item': [eng_step]},
+                               stop_device=lambda name: events.append(('stop', name)))
+        Binding(task, {('APV_0', 'global.engineer'): eng_account}, None, None, None)
+
+        # Reject cmd_eng if account.methods does not authorize cmd_eng
+        wrong_account = Account(None, 'engineer', 'global.engineer', frozenset(['cmd_config']), 'enable', 'cli')
+        with self.assertRaises(Unverified):
+            Binding(task, {('APV_0', 'global.engineer'): wrong_account}, None, None, None)
+
+        sent = []
+        login = SimpleNamespace(
+            observe=lambda: expected,
+            cmd_eng=lambda line, **kw: sent.append((line, kw)) or 'diag ok',
+            last_execution=lambda: dict(method='cmd_eng', channel='cli', identity=expected,
+                                        sha256=digest('show diag'), timeout=30),
+            close=lambda: events.append('login_close'),
+        )
+        handle = SimpleNamespace(
+            observe_admin=lambda: {'segment': None, 'identity': 'enable'},
+            login=lambda ref: events.append(('login', ref)) or login,
+            restore_admin=lambda: events.append('restore_admin'),
+            release=lambda: events.append('release'),
+        )
+        session = Session(task, handle, 'item', eng_step, eng_account, 'show diag', None)
+        self.assertEqual(session.observe(), {'segment': None, 'identity': 'enable'})
+        session.enter()
+        actual = session.execute('show diag')
+        self.assertEqual(sent, [('show diag', {'timeout': 30})])
+        self.assertEqual(actual['output'], 'diag ok')
+        self.assertEqual(actual['identity'], expected)
+        self.assertEqual(actual['executed_sha256'], digest('show diag'))
+        self.assertEqual(actual['channel'], 'cli')
+        self.assertEqual(actual['timeout'], 30)
+        session.restore()
+        session.close()
+        self.assertEqual(events, [('login', 'global.engineer'), 'login_close', 'restore_admin', 'release'])

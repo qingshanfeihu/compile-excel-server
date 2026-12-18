@@ -70,7 +70,7 @@ class Binding:
                 account = accounts.get((step['object'], step['context']))
                 require(row not in self._rows and account and account.login_ref and
                         account.segment == step['segment'] and account.identity == step['identity'] and
-                        method in account.methods and method in ('cmd_config', 'cmds_config', 'cmd_enable', 'array_config', 'batch_cli'))
+                        method in account.methods and method in ('cmd_config', 'cmds_config', 'cmd_enable', 'cmd_eng', 'array_config', 'batch_cli'))
                 require(step.get('channel') == account.channel)
                 if account.channel == 'api':
                     require(method == 'batch_cli')

@@ -102,10 +102,11 @@ class CellIntegration(unittest.TestCase):
         with self.assertRaises(ManagedUnavailable):
             self.run_cell('array_config', segment='unit')
         for scope in [None, 'unit']:
-            for method in ['cmd_config', 'cmd_enable', 'batch_cli']:
+            for method in ['cmd_config', 'cmd_enable', 'cmd_eng', 'batch_cli']:
                 with self.subTest(method=method, scope=scope):
                     self.run_cell(method, segment=scope)
 
     def test_failure_paths(self):
         self.run_cell('cmd_config', segment='unit', restore=False)
+        self.run_cell('cmd_eng', segment=None, restore=False)
         self.run_cell('batch_cli', segment='unit', business=False)
