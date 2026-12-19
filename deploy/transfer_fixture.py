@@ -127,6 +127,11 @@ class Telnet(socketserver.BaseRequestHandler):
 
 
 def http_handler(files, capture=None):
+    digests = {
+        route: (hashlib.sha256(data).hexdigest(), hashlib.sha256(data[:65536]).hexdigest())
+        for route, data in files.items()
+    }
+
     class Samples(BaseHTTPRequestHandler):
         def setup(self):
             self.accepted = time.monotonic_ns()
@@ -138,7 +143,10 @@ def http_handler(files, capture=None):
         def serve_file(self, body):
             payload = files.get(self.path)
             if capture is not None and body and payload is not None:
-                from accepted_connection import observe
+                try:
+                    from accepted_connection import observe
+                except ImportError:
+                    from deploy.accepted_connection import observe
                 observe(capture, self.connection, self.path, self.accepted)
             self.send_response(200 if payload is not None else 404)
             self.send_header("Content-Type", "application/octet-stream")
@@ -148,15 +156,26 @@ def http_handler(files, capture=None):
             if body and payload is not None:
                 previous_timeout = self.connection.gettimeout()
                 self.connection.settimeout(STREAM_WRITE_TIMEOUT)
+                completed_write = False
                 try:
                     with memoryview(payload) as view:
                         for offset in range(0, len(view), STREAM_CHUNK_BYTES):
                             self.wfile.write(view[offset:offset + STREAM_CHUNK_BYTES])
+                    self.wfile.flush()
+                    completed_write = True
                 finally:
                     try:
                         self.connection.settimeout(previous_timeout)
                     except OSError:
                         pass
+                if completed_write and capture is not None:
+                    try:
+                        from accepted_connection import observe_transfer
+                    except ImportError:
+                        from deploy.accepted_connection import observe_transfer
+                    payload_sha, prefix_sha = digests[self.path]
+                    observe_transfer(capture, self.connection, self.path, self.accepted,
+                                     len(payload), payload_sha, prefix_sha)
 
         def do_GET(self):
             self.serve_file(True)

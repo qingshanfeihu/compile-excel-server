@@ -8,8 +8,11 @@ import time
 
 import pytest
 
-from deploy.accepted_connection import SynCapture, enable, endpoints, observe
+from deploy.accepted_connection import SynCapture, TransferCapture, enable, endpoints, observe, observe_transfer
+from deploy.transfer_fixture import Access, http_handler
 from gateway.agent.traffic import Traffic
+import threading
+import urllib.request
 
 
 class Sample:
@@ -107,3 +110,68 @@ def test_linux_receiver_uses_a_real_header_without_a_packet_socket(tmp_path):
                 observe(tmp_path,conn,'/sample',time.monotonic_ns())
         observed = capture.stop_and_save()
         assert observed.complete and observed.packets == [target]
+
+
+def test_transfer_capture_records_full_stream_and_rejects_early_disconnect(tmp_path):
+    tmp_path.chmod(0o700)
+    payload = (b"0123456789abcdef" * 4096) * 16  # 1 MiB chunked transfer
+    payload_sha = sha256(payload).hexdigest()
+    prefix_sha = sha256(payload[:65536]).hexdigest()
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    server = Access("127.0.0.1", port, {"127.0.0.1"}, http_handler({"/large.txt": payload}, capture=tmp_path))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # 1. Full download succeeds and emits correlated completion receipt
+        cap = TransferCapture(
+            tmp_path, "127.0.0.1", "127.0.0.1", port, "/large.txt",
+            len(payload), payload_sha, "177591796263819392", 1, "c" * 64, 30,
+        )
+        cap.start()
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/large.txt", timeout=10) as resp:
+            got = resp.read()
+        assert len(got) == len(payload)
+        obs = cap.stop_and_save()
+        assert obs.complete is True and obs.stopped is True
+        assert obs.bytes_sent == len(payload)
+        assert obs.payload_sha256 == payload_sha
+        assert obs.prefix_sha256 == prefix_sha
+        assert obs.source == sha256(cap.path.read_bytes()).hexdigest()
+        assert not (tmp_path / "active-transfer.json").exists()
+
+        # 2. Mid-stream disconnect does NOT write a completion receipt
+        cap2 = TransferCapture(
+            tmp_path, "127.0.0.1", "127.0.0.1", port, "/large.txt",
+            len(payload), payload_sha, "177591796263819392", 2, "d" * 64, 30,
+        )
+        cap2.start()
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+            sock.sendall(b"GET /large.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            sock.recv(1024)
+            # Abort connection early with SO_LINGER RST so server write fails
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        time.sleep(0.15)
+        obs2 = cap2.stop_and_save()
+        assert obs2.complete is False and obs2.stopped is True
+        assert not (tmp_path / "active-transfer.json").exists()
+
+        # 3. Concurrent SynCapture + TransferCapture use independent lock/active files without collision
+        syn = SynCapture(tmp_path, Traffic("127.0.0.1", "127.0.0.1", "tcp", port, "egress"),
+                         "/large.txt", "177591796263819392", 3, "e" * 64, Traffic, 30)
+        tr = TransferCapture(
+            tmp_path, "127.0.0.1", "127.0.0.1", port, "/large.txt",
+            len(payload), payload_sha, "177591796263819392", 3, "e" * 64, 30,
+        )
+        syn.start()
+        tr.start()
+        assert (tmp_path / "active.json").exists() and (tmp_path / "active-transfer.json").exists()
+        obs_tr = tr.stop_and_save()
+        obs_syn = syn.stop_and_save()
+        assert obs_tr.stopped is True and obs_syn.stopped is True
+        assert not (tmp_path / "active.json").exists() and not (tmp_path / "active-transfer.json").exists()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
