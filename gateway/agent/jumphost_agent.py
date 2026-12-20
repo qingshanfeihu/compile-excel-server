@@ -385,6 +385,8 @@ def _is_prompt_line(line, prompt):
 
 def _is_caret_error(text, cmd, prompt):
     """True when the device answered only with a caret line: the command is not valid at this CLI level."""
+    if "^" not in text:
+        return False
     kept = [ln for ln in text.splitlines() if ln.strip() not in (cmd, "")]
     while kept and (not kept[-1].strip() or _is_prompt_line(kept[-1], prompt)):
         kept.pop()
