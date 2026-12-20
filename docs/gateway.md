@@ -112,7 +112,7 @@ The gateway uses the compact UTF-8 JSON array of host, IP, port, application pro
 
 The authenticated session requires the server to challenge the login and accept its response. FTPS uses a protected data connection by default. A test that explicitly requires clear sample data can set `clear_data = true` for its own registration. Authentication always uses TLS. A transfer must finish on the same peer and match the expected size and digest. Provisioning and recovery require separate task evidence. See [Python FTP over TLS](https://docs.python.org/3/library/ftplib.html#ftplib.FTP_TLS.prot_p).
 
-0.6.5 可用 `deploy/sample_downloads.py` 在私有测试网段提供两个只读样本。配置文件为 `bed.sample_directory` 下的 `downloads/downloads.json`。其中 `bind`、`host` 和 `clients` 分别指定监听地址、设备名和允许的源地址。`ftp` 和 `tftp` 各指定 `port`、`path`、`bytes` 和 `sha256`，FTP 另需 `auth_ref`。样本文件就在该目录内，每个协议一个文件，最多 1 MiB。用受限用户和仅限所有者的目录执行 `initialize` 生成该服务独占的 FTP 测试账号，再以相同目录执行 `serve`。该账号只用于这份样本。服务拒绝写入、列目录和主动 FTP 连接。网关按应用协议登记服务，分别校验从网络取回的内容。网关读到样本只证明测试端点的状态。
+0.6.5 可用 `deploy/sample_downloads.py` 在私有测试网段提供两个只读样本。配置文件为 `bed.sample_directory` 下的 `downloads/downloads.json`。其中 `bind`、`host` 和 `clients` 分别指定监听地址、设备名和允许的源地址。`ftp` 和 `tftp` 各指定 `port`、`path`、`bytes` 和 `sha256`，FTP 另需 `auth_ref`。样本文件就在该目录内，每个协议一个文件。用受限用户和仅限所有者的目录执行 `initialize` 生成该服务独占的 FTP 测试账号，再以相同目录执行 `serve`。该账号只用于这份样本。服务拒绝写入、列目录和主动 FTP 连接。网关按应用协议登记服务，分别校验从网络取回的内容。网关读到样本只证明测试端点的状态。
 
 0.6.7 的只读样本服务可选择 `capture_syn`。将 `accepted_connection.py` 随 `transfer_fixture.py` 安装。Linux 下从接受连接的套接字读取内核保存的首个 SYN 报头，参见 [Linux TCP 接口](https://github.com/torvalds/linux/blob/master/include/uapi/linux/tcp.h)。运行器和服务共用仅限所有者的 `connection-readings` 目录。只记录登记的源地址、目的地址、端口、下载路径和时间范围内的连接。按调用标识、行号、地址和端口核对唯一报头。采集结束先撤销本次登记，再核对文件。缺少报头或对应多条连接时保留未知。首包不能证明完整传输，也不能单独证明 NAT 之前的地址。
 

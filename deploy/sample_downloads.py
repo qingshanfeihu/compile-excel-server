@@ -40,16 +40,15 @@ def registration(base):
     document = json.loads((base / "downloads.json").read_bytes())
     bind = address(document["bind"])
     clients = {address(ip) for ip in document["clients"]}
-    require(bind in clients and len(clients) <= 32)
+    require(bind in clients)
     settings = {}
     for transport in ("ftp", "tftp"):
         config = document[transport]
         path = config["path"]
         require(type(config["port"]) is int and 1024 <= config["port"] <= 65535)
-        require(re.fullmatch(r"/[A-Za-z0-9_][A-Za-z0-9_.-]{0,126}", path))
+        require(re.fullmatch(r"/[A-Za-z0-9_][A-Za-z0-9_.-]*", path))
         file = base / path[1:]
         owned(file)
-        require(file.stat().st_size <= 1024 * 1024)
         data = file.read_bytes()
         require(len(data) == config["bytes"] and hashlib.sha256(data).hexdigest() == config["sha256"])
         settings[transport] = (config["port"], path.encode("ascii"), data)
@@ -67,20 +66,17 @@ class Restricted:
 
     def __init__(self, bind, clients, setting, handler):
         self.clients = clients
-        self.slots = threading.BoundedSemaphore(8)
         port, self.route, self.payload = setting
         super().__init__((bind, port), handler)
 
     def verify_request(self, request, client_address):
-        return client_address[0] in self.clients and self.slots.acquire(False)
+        return client_address[0] in self.clients
 
     def process_request_thread(self, request, client_address):
         try:
             super().process_request_thread(request, client_address)
         except OSError:
             pass
-        finally:
-            self.slots.release()
 
     def handle_error(self, request, client_address):
         # A client may close either data channel at any time. Never log its input.
@@ -96,11 +92,9 @@ class TftpServer:
 
     timeout = 3.0
     max_retransmits = 2
-    queue_limit = 16
 
     def __init__(self, bind, clients, setting):
         self.clients = clients
-        self.slots = threading.BoundedSemaphore(8)
         port, self.route, self.payload = setting
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
@@ -154,7 +148,6 @@ class TftpServer:
             with self._sessions_lock:
                 if self.sessions.get(client_address) is inbox:
                     self.sessions.pop(client_address, None)
-            self.slots.release()
 
     def _dispatch(self, packet, client_address):
         if client_address[0] not in self.clients:
@@ -164,10 +157,7 @@ class TftpServer:
             with self._sessions_lock:
                 inbox = self.sessions.get(client_address)
             if inbox is not None:
-                try:
-                    inbox.put_nowait(packet)
-                except queue.Full:
-                    pass
+                inbox.put_nowait(packet)
             return
         if opcode != b"\x00\x01" or not packet.endswith(b"\x00") or len(packet) > 512:
             return
@@ -177,9 +167,7 @@ class TftpServer:
         with self._sessions_lock:
             if self._stop.is_set() or client_address in self.sessions:
                 return
-            if not self.slots.acquire(False):
-                return
-            inbox = queue.Queue(maxsize=self.queue_limit)
+            inbox = queue.Queue()
             self.sessions[client_address] = inbox
         try:
             threading.Thread(
@@ -190,7 +178,6 @@ class TftpServer:
         except Exception:
             with self._sessions_lock:
                 self.sessions.pop(client_address, None)
-            self.slots.release()
 
     def serve_forever(self, poll_interval=0.2):
         self._done.clear()
@@ -221,10 +208,7 @@ class TftpServer:
         with self._sessions_lock:
             queues = list(self.sessions.values())
         for inbox in queues:
-            try:
-                inbox.put_nowait(None)
-            except queue.Full:
-                pass
+            inbox.put_nowait(None)
         self._done.wait()
 
     def server_close(self):
@@ -251,9 +235,9 @@ class Ftp(socketserver.StreamRequestHandler):
         bind = self.server.server_address[0]
         self.reply("220 Sample downloads")
         try:
-            for _ in range(32):
-                raw = self.rfile.readline(514)
-                if not raw.endswith(b"\r\n") or len(raw) > 512:
+            while True:
+                raw = self.rfile.readline()
+                if not raw.endswith(b"\r\n"):
                     return
                 verb, _, arg = raw[:-2].partition(b" ")
                 verb = verb.upper()

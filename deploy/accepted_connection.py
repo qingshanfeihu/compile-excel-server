@@ -110,10 +110,10 @@ def observe(directory, connection, path, accepted):
 class SynCapture:
     def __init__(self, directory, target, route, item, row, correlation, traffic, timeout):
         self.base, self.target, self.traffic = Path(directory), target, traffic
-        require(type(row) is int and row>0 and type(timeout) is int and 0 < timeout <= 600)
+        require(type(row) is int and row>0 and type(timeout) is int and timeout > 0)
         require(re.fullmatch("[0-9a-f]{64}",correlation) and target.protocol == "tcp"
                 and target.direction == "egress" and target.translated_source in (None, target.source))
-        require(re.fullmatch(r"/[A-Za-z0-9._/-]{1,160}",route) and ".." not in route.split("/"))
+        require(re.fullmatch(r"/[A-Za-z0-9._/-]+",route) and ".." not in route.split("/"))
         self.scope = dict(item=item,row=row,correlation=correlation,source=target.source,destination=target.destination,
                           port=target.port,route=route)
         self.path = self.base/(correlation+".jsonl")
@@ -138,7 +138,7 @@ class SynCapture:
                                    complete=False,stopped=True,packets=[],source=None)
             if not self.path.exists():
                 return result
-            require(not self.path.is_symlink() and self.path.stat().st_size <= 65536)
+            require(not self.path.is_symlink())
             content=self.path.read_bytes()
             result.source=identity(content)
             records=content.splitlines()
@@ -189,11 +189,11 @@ class TransferCapture:
     def __init__(self, directory, source_ip, destination_ip, port, route, expected_bytes,
                  expected_sha256, item, row, correlation, timeout):
         self.base = Path(directory)
-        require(type(row) is int and row > 0 and type(timeout) is int and 0 < timeout <= 600)
+        require(type(row) is int and row > 0 and type(timeout) is int and timeout > 0)
         require(type(port) is int and 1 <= port <= 65535)
         require(type(expected_bytes) is int and expected_bytes > 0)
         require(re.fullmatch("[0-9a-f]{64}", correlation) and re.fullmatch("[0-9a-f]{64}", expected_sha256))
-        require(re.fullmatch(r"/[A-Za-z0-9._/-]{1,160}", route) and ".." not in route.split("/"))
+        require(re.fullmatch(r"/[A-Za-z0-9._/-]+", route) and ".." not in route.split("/"))
         src = str(IPv4Address(source_ip))
         dst = str(IPv4Address(destination_ip))
         self.scope = dict(item=item, row=row, correlation=correlation, source=src, destination=dst,
@@ -221,7 +221,7 @@ class TransferCapture:
                                      bytes_sent=None, payload_sha256=None, prefix_sha256=None, source=None)
             if not self.path.exists():
                 return result
-            require(not self.path.is_symlink() and self.path.stat().st_size <= 65536)
+            require(not self.path.is_symlink())
             content = self.path.read_bytes()
             result.source = identity(content)
             records = content.splitlines()

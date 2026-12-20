@@ -91,19 +91,12 @@ class Access(socketserver.ThreadingTCPServer):
 
     def __init__(self, bind, port, clients, handler):
         self.clients = clients
-        self.capacity = threading.BoundedSemaphore(8)
         require(type(port) is int and 1024 <= port <= 65535)
         super().__init__((bind, port), handler)
 
     def verify_request(self, request, client_address):
         request.settimeout(6)
-        return client_address[0] in self.clients and self.capacity.acquire(False)
-
-    def process_request_thread(self, request, client_address):
-        try:
-            super().process_request_thread(request, client_address)
-        finally:
-            self.capacity.release()
+        return client_address[0] in self.clients
 
     def handle_error(self, request, client_address):
         # No connection payload, login name, or client-supplied path in the log.
@@ -243,7 +236,7 @@ def archive_handler(key, account, password, route, payload):
 
         def check_channel_exec_request(self, channel, command):
             try:
-                allowed = len(command) < 1024 and shlex.split(command.decode("ascii")) == ["scp", "-f", route]
+                allowed = shlex.split(command.decode("ascii")) == ["scp", "-f", route]
             except (UnicodeError, ValueError):
                 return False
             if not allowed or self.begin.is_set():
