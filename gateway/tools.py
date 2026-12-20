@@ -1467,7 +1467,14 @@ class Gateway:
             raise ToolError("device_index must be a non-negative integer")
         # The conf decides what an index means: its devices keep their indexes, and the bed hosts are the fixed
         # indexes beyond them. A device is never shadowed by a host, and a host line never reaches a device.
-        device_count = len(framework.device_ips(framework.read_conf(self.cfg)))
+        try:
+            device_count = len(framework.device_ips(framework.read_conf(self.cfg)))
+        except framework.FrameworkError:
+            # Without the conf an index cannot be told apart. The lease is checked first, as for every other refusal
+            # of this tool, so that a caller who does not hold it is told nothing about the bed.
+            self._lease(caller, args)
+            self._set_stage("probe")
+            raise
         host = None
         if index >= device_count:
             host = framework.HOST_PROBE_MAP.get(index)

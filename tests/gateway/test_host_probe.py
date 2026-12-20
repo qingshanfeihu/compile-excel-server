@@ -14,7 +14,7 @@ from gateway import framework
 from gateway.agent import jumphost_agent
 from gateway.tools import _readonly_linux_problem
 
-from test_gateway import ALICE, _lease
+from test_gateway import ALICE, BOB, _lease
 
 # What the Hub's authoring checks accept and refuse before they send a host line. The gateway is the last gate,
 # so a line that can write, execute or redirect must be refused here whoever sends it.
@@ -241,6 +241,17 @@ def test_an_index_that_is_neither_a_device_nor_a_host_names_what_is_allowed(fake
     path.write_text(path.read_text().replace("clientd = 192.0.2.34\n", ""))
     missing = gw.call(ALICE, "probe_show", {**lease, "command": "uname", "device_index": 3})
     assert not missing["ok"] and "clientd" in missing["error"] and "[env]" in missing["error"]
+
+
+def test_a_caller_without_the_lease_is_told_nothing_of_an_unreadable_conf(fake_env):
+    gw = fake_env["gateway"]
+    asked = {**_lease(gw), "command": "show version"}
+    stranger = gw.call(BOB, "probe_show", asked)
+    assert stranger["ok"] is False
+    gw.cfg.conf_path.unlink()
+    assert gw.call(BOB, "probe_show", asked) == stranger
+    holder = gw.call(ALICE, "probe_show", asked)
+    assert holder["ok"] is False and holder["stage"] == "probe" and holder["reached_device"] is False
 
 
 def test_a_device_keeps_its_index_when_the_bed_has_more_than_two(fake_env, monkeypatch):
