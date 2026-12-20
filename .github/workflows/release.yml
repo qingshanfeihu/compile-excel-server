@@ -18,7 +18,7 @@ jobs:
             pyarch: arm64
           - tag: darwin-x86_64     # arm64 runner 经 Rosetta 跑 x64 Python 出 x86_64 包
             pyarch: x64
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
