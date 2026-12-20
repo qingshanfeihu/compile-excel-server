@@ -117,10 +117,13 @@ def test_transfer_capture_records_full_stream_and_rejects_early_disconnect(tmp_p
     payload = (b"0123456789abcdef" * 4096) * 16  # 1 MiB chunked transfer
     payload_sha = sha256(payload).hexdigest()
     prefix_sha = sha256(payload[:65536]).hexdigest()
+    # Far larger than the socket buffers of both sides, so a client that resets after its first read always
+    # leaves the server mid-stream instead of the whole body having been queued before the reset arrives.
+    aborted = b"0123456789abcdef" * (2 * 1024 * 1024)
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
-    server = Access("127.0.0.1", port, {"127.0.0.1"}, http_handler({"/large.txt": payload}, capture=tmp_path))
+    server = Access("127.0.0.1", port, {"127.0.0.1"}, http_handler({"/large.txt": payload, "/aborted.bin": aborted}, capture=tmp_path))
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -133,6 +136,12 @@ def test_transfer_capture_records_full_stream_and_rejects_early_disconnect(tmp_p
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/large.txt", timeout=10) as resp:
             got = resp.read()
         assert len(got) == len(payload)
+        # The sample server writes the completion receipt on its own thread after the last chunk, so the client
+        # can finish reading first. Stop the capture only once the server's receipt exists; the capture then
+        # waits for the server's lock before reading it.
+        deadline = time.monotonic() + 30
+        while not cap.path.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
         obs = cap.stop_and_save()
         assert obs.complete is True and obs.stopped is True
         assert obs.bytes_sent == len(payload)
@@ -143,12 +152,12 @@ def test_transfer_capture_records_full_stream_and_rejects_early_disconnect(tmp_p
 
         # 2. Mid-stream disconnect does NOT write a completion receipt
         cap2 = TransferCapture(
-            tmp_path, "127.0.0.1", "127.0.0.1", port, "/large.txt",
-            len(payload), payload_sha, "177591796263819392", 2, "d" * 64, 30,
+            tmp_path, "127.0.0.1", "127.0.0.1", port, "/aborted.bin",
+            len(aborted), sha256(aborted).hexdigest(), "177591796263819392", 2, "d" * 64, 30,
         )
         cap2.start()
         with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
-            sock.sendall(b"GET /large.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            sock.sendall(b"GET /aborted.bin HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
             sock.recv(1024)
             # Abort connection early with SO_LINGER RST so server write fails
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
