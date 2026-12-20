@@ -63,6 +63,24 @@ cexg sample-config > ~/.config/cexg/gateway.toml
 
 ### 第三步：自检并启动
 
+0.5.9 在普通管理模式的超时记录里按预期提示符识别等待重启。命令字段为空仍保留这次超时。不能据此断定是否已发送重启命令或设备是否已经重启。
+
+0.5.8 支持可选的 `[upgrade.recovery]`，只在专用安装网关使用。管理员提供 `image`（已固定摘要的镜像）、`builds`（按设备顺序记录的完整运行器构建名）、`scripts`（同序的恢复脚本 SHA-256 数组）和 `request_sha256`（含新尝试序号的请求原件摘要）。脚本负责在操作前复核分区和设备状态，已达标的设备只回读版本。仅凭分区顺序不能指定启动编号。
+
+普通检查的 `ready` 不变。只有设备构建读数完整、逐台与批准的混合状态一致、目标构建已在部分设备生效，且其他检查和脚本摘要均相符，才返回 `recovery.ready=true`。同时返回目标构建、请求摘要、尚未达标的设备下标 `pending`。执行器需核对这组独立字段。该模式拒绝工作簿和其他安装请求，同一租约内只允许使用一次本次检查结果，已有任务的请求摘要不能再次启动。它不会自动提交作业。恢复结束后改回普通检查，并分别核对每台设备的版本。
+
+0.5.7 的安装结果可在 `cases[].read_timeouts` 列出本任务会话尾部的 `IST_READ_UNTIL_TIMEOUT` 记录。每项含等待秒数 `seconds`、是否等待重启确认 `reboot_confirmation` 和是否读取版本 `version_read`。该字段不带命令和提示符。未见标记不能证明没有超时。超时后设备可能仍在处理，不能据此再次发送安装请求。运行器原判和设备当前构建分别核对。
+
+0.5.6 起，`bed_topology` 的 `observation.interfaces_sha256` 由本次探测生成。将设备名转成小写，按名称排序，每个名称对应升序的 CIDR 数组，包含管理接口，排除主机回环及本地链路 IPv6 地址。对无多余空白的 UTF-8 JSON 对象取 SHA-256。主机没有回报连接地址、名称冲突或被测设备没有全部核实，摘要为空。执行器可要求该值等于清单接口以同一规则计算出的摘要。设备认证被拒后，网关对受阻的探测返回 `authentication_failed=true`。
+
+0.5.5 起，`bed_topology` 在 `observation.device_probes` 中按设备顺序返回本次是否取得完整输出、解析出的接口数、管理地址是否匹配和拓扑是否匹配。设备回显截断、接口无法解析、管理地址不属于该设备或最终拓扑与回读不一致时，设备仍列在 `unprobed_devices`。缓存仅在同一网关进程、同一租约内复用，`refresh=true` 会重新读取。
+
+0.5.4 起，设备构建无法唯一确定账号段时，网关在设备登录前停止。可在 `[framework]` 中将 `device_section` 设为已核实的框架配置段名。此处只写名称，不写口令。目标镜像的名称不能证明当前设备使用哪一段。只读探测收到设备认证拒绝后，当前网关进程不再尝试其他设备或其他账号。先核实配置，完成本地自检后再启动。网关仍需对照设备回报的构建和实际账号配置。
+
+使用构建库时可同时配置 `upgrade.image_source` 和 `[upgrade.image_sha256]`。表中的键为带引号的镜像文件名，值为从可信构建清单核对的 64 位小写 SHA-256。只接受表内文件。已有镜像先读回核对，内容不符不替换。新镜像下载后在文件服务器上再次读取，摘要一致才发布。任何一步失败都不运行安装用例。没有此表的部署保留原有的用例取镜像路径，不能据此证明镜像已验签。
+
+打算让 Hub 派发装构建作业时，用 `cexg check --upgrade --config gateway.toml` 单独检查升级条件。此检查只读本机文件，退出码 0 表示设备地址、已声明的设备名称、按设备排列的升级用例和脚本路径通过核对。旧配置没有声明 marks 时仍按地址顺序读取。工具不读取设备当前构建，不证明镜像可用或升级成功。普通自检仍可独立用于没有升级能力的网关。
+
 ```bash
 cexg check --config ~/.config/cexg/gateway.toml     # 检查配置与框架，不碰设备
 cexg serve --config ~/.config/cexg/gateway.toml     # 前台运行
@@ -75,6 +93,44 @@ sudo systemctl daemon-reload && sudo systemctl enable --now cexg
 ```
 
 服务单元必须保留 `KillMode=process`（样例里已经写了），否则重启网关会连带杀掉正在跑的用例。
+
+## 已登记的服务
+
+### 0.6.8 受管测试服务
+
+命名 FTPS 服务使用隐式 TLS，要求登记文件和本地 `auth_ref`。FTPS 的 `tls_ca_sha256` 是本次服务使用的 CA 文件的 SHA-256。HTTPS 读取有登记的文件时也支持该字段，缺省沿用系统信任设置。私有证书仍核对服务器声明的地址。详细接口见 [Python SSL 文档](https://docs.python.org/3/library/ssl.html#ssl.create_default_context)。
+
+网关用服务返回的 `binding_sha256` 定位 `<sample_directory>/tls/<binding_sha256>/`。摘要按主机、IP、端口、应用协议、认证引用和文件路径依次组成的紧凑 JSON 数组的 UTF-8 字节计算。目录内 `ca.pem` 存放本站点的信任证书。FTPS 的 `reader.netrc` 只有一条与登记 IP 对应的临时测试身份，按 `machine`、`login`、`password` 顺序存放。用户名与密码各用 1 到 192 个英文字母、数字、点、下划线或短横线。目录和文件仅限网关运行用户读取。身份和证书都不放进工作簿。
+
+只有服务端在用户名之后发出 331、再接受认证并返回 230，才记录认证成功。默认加密数据连接。原始场景明确要求测试明文数据通道时，单个 FTPS 登记可指定 `clear_data = true`，登录始终使用 TLS。核对下载要求被动连接仍指向同一个对端、收到传输完成回复且文件长度和摘要一致。FTPS 样本上限为 1 MiB。缺少登记、已绑定证书或可核对的响应时，不据此认定通过。虚拟服务的建立及恢复另由受管任务负责。
+
+### Managed test services in 0.6.8
+
+Implicit FTPS requires a named file and a local `auth_ref`. Set `tls_ca_sha256` to the digest of the enrolled CA file. An HTTPS file check can also specify this field. The default for HTTPS remains system trust. The verified certificate must cover the registered IP address.
+
+The gateway uses the compact UTF-8 JSON array of host, IP, port, application protocol, authentication reference and file path to calculate `binding_sha256`. Its private directory is `<sample_directory>/tls/<binding_sha256>/`. The directory contains `ca.pem` and, for FTPS, a single-machine `reader.netrc` for that IP. Both directory and files must be private to the gateway account. The test login and password each consist of 1 to 192 ASCII letters, digits, dots, underscores or hyphens.
+
+The authenticated session requires the server to challenge the login and accept its response. FTPS uses a protected data connection by default. A test that explicitly requires clear sample data can set `clear_data = true` for its own registration. Authentication always uses TLS. A transfer must finish on the same peer and match the expected size and digest. The sample limit is 1 MiB. Provisioning and recovery require separate task evidence. See [Python FTP over TLS](https://docs.python.org/3/library/ftplib.html#ftplib.FTP_TLS.prot_p).
+
+0.6.5 可用 `deploy/sample_downloads.py` 在私有测试网段提供两个只读样本。配置文件为 `bed.sample_directory` 下的 `downloads/downloads.json`。其中 `bind`、`host` 和 `clients` 分别指定监听地址、设备名和允许的源地址。`ftp` 和 `tftp` 各指定 `port`、`path`、`bytes` 和 `sha256`，FTP 另需 `auth_ref`。样本文件就在该目录内，每个协议一个文件，最多 1 MiB。用受限用户和仅限所有者的目录执行 `initialize` 生成该服务独占的 FTP 测试账号，再以相同目录执行 `serve`。该账号只用于这份样本。服务拒绝写入、列目录和主动 FTP 连接。网关按应用协议登记服务，分别校验从网络取回的内容。网关读到样本只证明测试端点的状态。
+
+0.6.7 的只读样本服务可选择 `capture_syn`。将 `accepted_connection.py` 随 `transfer_fixture.py` 安装。Linux 下从接受连接的套接字读取内核保存的首个 SYN 报头，参见 [Linux TCP 接口](https://github.com/torvalds/linux/blob/master/include/uapi/linux/tcp.h)。运行器和服务共用仅限所有者的 `connection-readings` 目录。只记录登记的源地址、目的地址、端口、下载路径和时间范围内的连接。按调用标识、行号、地址和端口核对唯一报头。采集结束先撤销本次登记，再核对文件。缺少报头或对应多条连接时保留未知。首包不能证明完整传输，也不能单独证明 NAT 之前的地址。
+
+0.6.6 的 `framework.pin_device_keys` 默认为 `false`。启用后每个设备序号在状态目录有独立的 SSH 主机公钥文件。首次连接沿用现场首次信任的做法，认证成功后留下公钥。之后地址或公钥变化时终止连接。管理员可预先写入独立确认的主机公钥。认证拒绝在状态目录留下 `device-login-refused`，管理员核实设备、公钥和账号登记后才可移除。网关重启不清除此记录。
+
+0.6.4 读取设备本机文件时保持登记请求不变，设备端的读取仍受现场权限和协议支持限制。接收端最多读取 8192 字节的完整回显，超出后标记为截断。可核对的终端回执包含命令和响应的摘要。逐行摘要不能代替整份响应的核验。
+
+0.6.3 对登记的响应核对完整行序列，按换行符 LF 连接各行。只去掉终端边界的空行、一次完整命令回显及已确认的提示符。实际响应缺一行或多一行都会得到不同的摘要。
+
+0.6.2 可读取本机资源配置中的 file_rejections。每项声明包含一条完整响应的摘要、对应的应用列表和原始证据引用。只有本次完整回显与一项声明精确对应时，才返回设备明确拒绝协议的事实。文件内容不进入服务检查结果，也不会根据协议拒绝推断文件缺失。
+
+0.6.1 支持在同一地址和端口登记两项独立的归档读取服务。SCP 和 SFTP 通过同一个只读账号读取同一文件，网关按协议分别核对握手、认证、字节数和摘要。
+
+0.6.0 的 `env_prepare` 接受 `services_only=true` 和非空的 `services` 名称列表。调用者持有网关租约。只读模式只返回服务读数，不执行用例、安装构建或判定作业就绪。地址、文件路径与认证引用由网关配置确定，工作簿不能修改。认证失败后不再尝试同一认证引用。
+
+在 `[[bed.services]]` 中按服务登记名称、主机、接口地址、应用协议和端口。Telnet 至少要取得协商响应。SCP 只允许从本地绑定的只读测试服务取回已登记的文件，使用隔离的客户端目录和固定的主机公钥。文件登记含路径、字节数与 SHA-256。应用为 `file` 时端口为 0。指定 `device_index` 的文件必须由对应设备自己给出读数，设备没有提供完整证据时保持未知。没有指定设备时只读取 `bed.sample_directory` 中按主机和路径登记的样本。跳板机文件不能证明设备文件存在。
+
+`deploy/transfer_fixture.py` 是可选的沙盒测试服务，使用框架已有的 Paramiko。运维人员在私有目录中声明内网监听地址、允许的客户地址、样本名和摘要。它只响应 Telnet 协商和固定文件的 SCP 读取，也可提供指定的 HTTP 样本。不提供交互式命令、目录浏览、转发或文件写入。服务与被测设备各自的协议支持和权限分开核对。
 
 ## 网关提供的工具
 

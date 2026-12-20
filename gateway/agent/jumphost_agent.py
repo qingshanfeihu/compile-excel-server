@@ -98,14 +98,20 @@ def op_results(req):
     # 同一构建表里一案可能有多行（别的床、上一轮）；只认 url 落在本次运行报告目录下的那行
     marker = "/report/%s/" % req["run_dir"] if req.get("run_dir") else None
     owned = '/' + req['report_path'].strip('/') + '/' if req.get('report_path') else None
-    results, ignored = {}, 0
+    results, ignored, ambiguous = {}, 0, set()
     for row in rows:
         case_id, result = row[0], row[1]
         url = str(row[2] or "") if len(row) > 2 else ""
         if marker is None or marker not in url or (owned is not None and owned not in url):
             ignored += 1
             continue
-        results[bare_autoid(case_id)] = str(result)
+        key = bare_autoid(case_id)
+        if key in results:
+            ambiguous.add(key)
+        results[key] = str(result)
+    if ambiguous:
+        return {"error": "the same task has multiple result rows for a case",
+                "ambiguous_count": len(ambiguous), "ignored_rows": ignored, "results": {}}
     return {"results": results, "ignored_rows": ignored}
 
 
@@ -116,15 +122,25 @@ class _CsiView(object):
         self.pending = []
 
     def feed(self, text):
+        if self.phase == "text" and "\x1b" not in text:
+            return text
         out = []
-        for char in text:
+        idx = 0
+        length = len(text)
+        while idx < length:
             if self.phase == "text":
-                if char == "\x1b":
-                    self.pending = [char]
-                    self.phase = "escape"
-                else:
-                    out.append(char)
+                esc = text.find("\x1b", idx)
+                if esc < 0:
+                    out.append(text[idx:])
+                    break
+                if esc > idx:
+                    out.append(text[idx:esc])
+                self.pending = ["\x1b"]
+                self.phase = "escape"
+                idx = esc + 1
                 continue
+            char = text[idx]
+            idx += 1
             if self.phase == "escape" and char == "[":
                 self.pending.append(char)
                 self.phase = "parameter"
@@ -158,6 +174,42 @@ class _CsiView(object):
         return remaining
 
 
+_TAIL_KEEP = 8192
+_TAIL_COMPACT = 16384
+
+
+def _compact_tail(prefix_chunks, tail):
+    """Move older output into prefix_chunks, keeping a bounded trailing window."""
+    if len(tail) <= _TAIL_COMPACT:
+        return tail
+    min_cut = len(tail) - _TAIL_KEEP
+    nl = tail.find("\n", min_cut)
+    if nl >= 0:
+        cut = nl + 1
+    else:
+        cr = tail.find("\r", min_cut)
+        cut = cr + 1 if cr >= 0 else min_cut
+    prefix_chunks.append(tail[:cut])
+    return tail[cut:]
+
+
+def _search_window(prefix_chunks, tail):
+    """Return (window, lead) preserving line-start anchor semantics on tail."""
+    if not prefix_chunks:
+        return tail, 0
+    if prefix_chunks[-1][-1] in ("\r", "\n"):
+        return "\n" + tail, 1
+    return "\x00" + tail, 1
+
+
+def _join_output(prefix_chunks, tail):
+    if not prefix_chunks:
+        return tail
+    if tail:
+        prefix_chunks.append(tail)
+    return "".join(prefix_chunks)
+
+
 def _erase_forms(drawn):
     """What a pager may send to wipe its prompt before the next page, longest first.
 
@@ -170,7 +222,7 @@ def _erase_forms(drawn):
     return tuple(forms)
 
 
-def read_until_prompt(chan, prompt, timeout, quiet=None, raw=None, raw_bytes=None):
+def read_until_prompt(chan, prompt, timeout, quiet=None, raw=None, raw_bytes=None, max_wire_bytes=None):
     """Read one frame, preserving wire bytes while interpreting pager controls."""
     quiet = QUIET_S if quiet is None else quiet
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
@@ -179,16 +231,22 @@ def read_until_prompt(chan, prompt, timeout, quiet=None, raw=None, raw_bytes=Non
     erase_pending = ""
     erase_expected = False
     awaiting_page = False
-    buf = ""
+    prefix_chunks = []
+    tail_buf = ""
     end = time.monotonic() + timeout
+    received = 0
     seen_at = None
     eof = False
     while time.monotonic() < end:
         if chan.recv_ready():
-            data = chan.recv(65535)
+            budget = 65535 if max_wire_bytes is None else min(65535, max_wire_bytes + 1 - received)
+            data = chan.recv(budget)
             if not data:
                 eof = True
                 break
+            received += len(data)
+            if max_wire_bytes is not None and received > max_wire_bytes:
+                return "", False
             if raw_bytes is not None:
                 raw_bytes.append(data)
             text = decoder.decode(data)
@@ -211,33 +269,37 @@ def read_until_prompt(chan, prompt, timeout, quiet=None, raw=None, raw_bytes=Non
                     erase_expected = False
             if text:
                 awaiting_page = False
-            buf += text
-            marker = _PAGER_LINE.search(buf)
+                tail_buf = _compact_tail(prefix_chunks, tail_buf + text)
+            window, lead = _search_window(prefix_chunks, tail_buf)
+            marker = _PAGER_LINE.search(window)
             if marker:
                 erase_forms = _erase_forms(marker.group(1).strip("\b"))
-                buf = buf[:marker.start(1)]
+                tail_buf = tail_buf[:marker.start(1) - lead]
                 chan.send(" ")
                 erase_expected = True
                 awaiting_page = True
                 seen_at = None
                 continue
-            ready = not decoder.getstate()[0] and not view.pending and not awaiting_page and prompt.search(buf)
+            ready = not decoder.getstate()[0] and not view.pending and not awaiting_page and prompt.search(window)
             seen_at = time.monotonic() if ready else None
             continue
         if seen_at is not None and time.monotonic() - seen_at >= quiet:
-            return buf, True
+            return _join_output(prefix_chunks, tail_buf), True
         if getattr(chan, "closed", False):
             eof = True
             break
         time.sleep(0.05)
     incomplete_utf8 = bool(decoder.getstate()[0])
-    tail = decoder.decode(b"", final=True)
+    final_text = decoder.decode(b"", final=True)
     if raw is not None:
-        raw.append(tail)
+        raw.append(final_text)
     incomplete_csi = bool(view.pending)
-    buf += erase_pending + view.feed(tail) + view.finish()
-    complete = eof and not incomplete_utf8 and not incomplete_csi and not awaiting_page and bool(prompt.search(buf))
-    return buf, complete
+    extra = erase_pending + view.feed(final_text) + view.finish()
+    if extra:
+        tail_buf = _compact_tail(prefix_chunks, tail_buf + extra)
+    window, _ = _search_window(prefix_chunks, tail_buf)
+    complete = eof and not incomplete_utf8 and not incomplete_csi and not awaiting_page and bool(prompt.search(window))
+    return _join_output(prefix_chunks, tail_buf), complete
 
 
 def _probe_wire_capture(chunks):
@@ -245,6 +307,30 @@ def _probe_wire_capture(chunks):
     return {"raw_output": data.decode("utf-8", "replace"),
             "raw_output_encoding": "utf-8-replace",
             "raw_output_base64": base64.b64encode(data).decode("ascii")}
+
+
+def _response_lines(command, frame, prompt, complete):
+    """Remove transport echo, blank framing and the already verified final prompt."""
+    end = prompt.search(frame) if complete else None
+    if not end or end.end() != len(frame):
+        return None
+    lines = frame[:end.start()].strip("\r\n").splitlines()
+    if not lines or not command:
+        return None
+    echoed = lines[0] == command or (lines[0].endswith(command) and prompt.fullmatch(lines[0][:-len(command)]))
+    start = 1 if echoed else 0
+    while start < len(lines) and not lines[start]:
+        start += 1
+    lines = lines[start:]
+    if not lines or len(lines) > 32 or any("\ufffd" in s for s in lines):
+        return None
+    return lines
+
+
+def _response_digest(command, frame, prompt, complete):
+    import hashlib
+    lines = _response_lines(command, frame, prompt, complete)
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest() if lines else None
 
 
 def _no_page_accepted(reply, prompt):
@@ -257,23 +343,55 @@ def _no_page_accepted(reply, prompt):
     return all(ln == "no page" for ln in lines[:-1])
 
 
+def prepare_device_key(client, ip, filename):
+    """Only the leased framework probe may enroll a previously unseen device."""
+    import os
+    import stat
+    import paramiko
+    if not filename or not os.path.lexists(filename):
+        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+        return bool(filename)
+    info = os.lstat(filename)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise ValueError("invalid managed host key file")
+    client.load_host_keys(filename)
+    if not client.get_host_keys().lookup(ip):
+        raise ValueError("managed seat address changed")
+    client.set_missing_host_key_policy(paramiko.RejectPolicy())
+    return False
+
+
+def enroll_device_key(client, ip, filename):
+    import os
+    transport = client.get_transport()
+    if not transport or not transport.is_authenticated():
+        raise ValueError("device session is not authenticated")
+    key = transport.get_remote_server_key()
+    data = "%s %s %s\n" % (ip, key.get_name(), key.get_base64())
+    with os.fdopen(os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as saved:
+        saved.write(data)
+        saved.flush()
+        os.fsync(saved.fileno())
+
+
 def op_probe(req):
     import paramiko
 
     cmd = str(req.get("command") or "").strip()
     ssh = paramiko.SSHClient()
-    # 设备常被重装，主机密钥会变；与 InfoTest 现行做法一致
-    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     reached = False
     wire_bytes = []
     notes = []
     try:
+        enroll = prepare_device_key(ssh, req["ip"], req.get("device_key"))
         ssh.connect(hostname=req["ip"], port=22, username=req["user"], password=req["passwd"],
                 timeout=15, look_for_keys=False, allow_agent=False)
         reached = True
         if req.get('login_marker'):
             with open(req['login_marker'], 'w') as marker:
                 marker.write('logged in')
+        if enroll:
+            enroll_device_key(ssh, req["ip"], req["device_key"])
         chan = ssh.invoke_shell()
         banner, complete = read_until_prompt(chan, _PROMPT_END, PROMPT_WAIT_S)
         if not complete:
@@ -303,9 +421,12 @@ def op_probe(req):
             notes.append("paging not switched off ('no page' was not accepted); "
                          "output is read page by page")
         chan.send(cmd + "\n")
-        out, complete = read_until_prompt(chan, prompt, COMMAND_WAIT_S, raw_bytes=wire_bytes)
+        limits = {"max_wire_bytes": 8192} if cmd.startswith('curl "file://') else {}
+        out, complete = read_until_prompt(chan, prompt, COMMAND_WAIT_S, raw_bytes=wire_bytes, **limits)
     except Exception as exc:
         result = {"error": "%s: %s" % (type(exc).__name__, exc), "reached_device": reached}
+        if isinstance(exc, getattr(paramiko, "AuthenticationException", ())):
+            result["authentication_failed"] = True
         result.update(_probe_wire_capture(wire_bytes))
         return result
     finally:
@@ -325,6 +446,13 @@ def op_probe(req):
         return result
     result = {"command": cmd, "output": "\n".join(lines), "reached_device": True}
     result.update(_probe_wire_capture(wire_bytes))
+    if cmd.startswith('curl "file://'):
+        digest = _response_digest(cmd, out, prompt, complete)
+        if digest:
+            import hashlib
+            result["response_sha256"] = digest
+            result["response_lines"] = [hashlib.sha256(line.encode("utf-8")).hexdigest()
+                                        for line in _response_lines(cmd, out, prompt, complete)]
     if not complete:
         # 等不到设备提示符：输出可能不全，不能当完整回显用
         result["truncated"] = True
@@ -411,6 +539,64 @@ def op_hosts(req):
     return {"hosts": out}
 
 
+def stage_bytes(sftp, target, url, expected, download):
+    """Verify a pinned image on the file server, including the already-present path."""
+    import errno
+    import hashlib
+    import secrets
+    import stat
+
+    def measure(path):
+        sha = hashlib.sha256()
+        total = 0
+        with sftp.open(path, "rb") as source:
+            for chunk in iter(lambda: source.read(1 << 20), b""):
+                total += len(chunk)
+                sha.update(chunk)
+        return total, sha.hexdigest()
+
+    try:
+        current = sftp.lstat(target)
+    except IOError as exc:
+        if exc.errno != errno.ENOENT:
+            raise
+    else:
+        if not stat.S_ISREG(current.st_mode) or not current.st_size:
+            return {"error": "existing image is not a nonempty regular file"}
+        result = {"status": "present", "path": target, "bytes": current.st_size}
+        if expected:
+            size, actual = measure(target)
+            if not size or actual != expected or size != current.st_size:
+                return {"error": "existing image does not match the registered SHA-256"}
+            result["sha256"] = actual
+        return result
+
+    partial = target + ".part-" + secrets.token_hex(10)
+    pending = False
+    try:
+        with download(url, timeout=60) as response, sftp.open(partial, "wx") as out:
+            pending = True
+            out.set_pipelined(True)
+            digest = hashlib.sha256()
+            written = 0
+            for chunk in iter(lambda: response.read(1 << 20), b""):
+                out.write(chunk)
+                digest.update(chunk)
+                written += len(chunk)
+        if not written:
+            return {"error": "the build repository returned an empty image"}
+        actual = digest.hexdigest()
+        if expected and (actual != expected or measure(partial) != (written, expected)):
+            return {"error": "staged image does not match the registered SHA-256"}
+        # Standard SFTP rename fails if another process has already published a file.
+        sftp.rename(partial, target)
+        pending = False
+        return {"status": "fetched", "path": target, "bytes": written, "sha256": actual, "source": url}
+    finally:
+        if pending:
+            sftp.remove(partial)
+
+
 def op_stage_image(req):
     """build_install 的镜像落位：InfoTest 的升级用例只在床内文件服务器（stage_dir）上没有镜像时才从它的镜像库下载，
     镜像库不一定有被测构建；这里像 InfoTest 的调度一样先把构建库里的镜像放到那里。文件已在且非空就不动（同升级用例的
@@ -443,37 +629,15 @@ def op_stage_image(req):
             return {"error": "host_key_mismatch", "host": req.get("host")}
         transport.auth_password(user, password)
         sftp = paramiko.SFTPClient.from_transport(transport)
-        target, partial = folder + "/" + image, folder + "/." + image + ".part"
-        try:
-            size = sftp.stat(target).st_size
-        except IOError:
-            size = None
-        if size:
-            return {"status": "present", "path": target, "bytes": size}
-        written = 0
-        digest = hashlib.sha256()
-        with urllib.request.urlopen(url, timeout=60) as response, sftp.open(partial, "wb") as out:
-            out.set_pipelined(True)
-            while True:
-                chunk = response.read(1 << 20)
-                if not chunk:
-                    break
-                out.write(chunk)
-                digest.update(chunk)
-                written += len(chunk)
-        if written == 0:
-            sftp.remove(partial)
-            return {"status": "failed", "error": "the build repository returned an empty image", "source": url}
-        if size is not None:
-            sftp.remove(target)
-        sftp.rename(partial, target)
-        sftp.chmod(target, 0o777)
+        result = stage_bytes(sftp, folder + "/" + image, url, req.get("expected_sha256"), urllib.request.urlopen)
+        if "error" in result:
+            return result
         pins.setdefault(ip, fingerprint)
         if pins_path:
             with open(pins_path + ".tmp", "w") as fh:
                 json.dump(pins, fh, sort_keys=True)
             os.replace(pins_path + ".tmp", pins_path)
-        return {"status": "fetched", "path": target, "bytes": written, "sha256": digest.hexdigest(), "source": url}
+        return result
     finally:
         transport.close()
 
@@ -482,8 +646,15 @@ OPS = {"results": op_results, "probe": op_probe, "hosts": op_hosts, "stage_image
 
 
 def main():
+    expected = None
+    if len(sys.argv) > 1:
+        if len(sys.argv) != 3 or sys.argv[1] != "--image-sha256" or not re.fullmatch("[0-9a-f]{64}", sys.argv[2]):
+            return 2
+        expected = sys.argv[2]
     try:
         req = json.loads(sys.stdin.read() or "{}")
+        if expected and (req.get("op") != "stage_image" or req.get("expected_sha256") != expected):
+            raise ValueError("the image digest does not match the launch")
         handler = OPS.get(req.get("op"))
         if handler is None:
             result = {"error": "unknown op"}
@@ -492,6 +663,8 @@ def main():
     except Exception as exc:  # noqa: BLE001 — 代理边界：只回异常类型与消息
         result = {"error": "%s: %s" % (type(exc).__name__, exc)}
     sys.stdout.write(json.dumps(result) + "\n")
+    if expected and (result.get("status") not in ("present", "fetched") or result.get("sha256") != expected):
+        return 2
     return 0
 
 

@@ -183,10 +183,10 @@ def test_public_probe_boundary_excludes_raw_bytes_text_and_unreviewed_metadata(t
            'raw_output_encoding':'utf-8-replace','raw_output_sha256':'private-hash',
            'raw_reference':'private-reference','reached_device':True}
     scope = {'read_conf':lambda cfg: None,'device_ips':lambda parser: ['192.0.2.70'],
-             'device_credentials':lambda parser, build: {'user':'synthetic','passwd':'synthetic'},
+             'device_credentials':lambda parser, build, explicit: {'user':'synthetic','passwd':'synthetic'},
              'agent_call':lambda *args, **kw: raw,'scrub_text':scrub,'FrameworkError':RuntimeError}
     exec(compile(isolated, str(source), 'exec'), scope)
-    reply = scope['probe'](types.SimpleNamespace(state_dir=tmp_path), 'show version', 'synthetic', 0)
+    reply = scope['probe'](types.SimpleNamespace(state_dir=tmp_path, device_section=""), 'show version', 'synthetic', 0)
     assert reply == {'command':'show version','output':'password=***','reached_device':True}
     assert scrubbed == ['show version', secret]
     assert raw['output'] == secret
@@ -292,21 +292,21 @@ def test_public_probe_scrubs_secret_exception_and_all_text_fields(tmp_path):
         seen.append(text)
         return text.replace(secret, 'password=***')
     scope = {'read_conf':lambda cfg: None,'device_ips':lambda parser: ['192.0.2.70'],
-             'device_credentials':lambda parser, build: {'user':'synthetic','passwd':'synthetic'},
+             'device_credentials':lambda parser, build, explicit: {'user':'synthetic','passwd':'synthetic'},
              'agent_call':lambda *args, **kw: reply,'scrub_text':scrub,'FrameworkError':RuntimeError}
     exec(compile(isolated, str(source), 'exec'), scope)
-    public = scope['probe'](types.SimpleNamespace(state_dir=tmp_path), 'show version', 'synthetic', 0)
+    public = scope['probe'](types.SimpleNamespace(state_dir=tmp_path, device_section=""), 'show version', 'synthetic', 0)
     assert public['error'] == 'RuntimeError: password=***'
     assert public['note'] == public['output'] == public['stderr'] == 'password=***'
     assert set(public) == {'command','output','error','note','stderr','reached_device'}
     assert seen == ['show version', secret, secret, 'RuntimeError: ' + secret, secret]
     # A malformed flag must not disclose its string or be coerced into a confirmed login.
     reply['reached_device'] = secret
-    invalid = scope['probe'](types.SimpleNamespace(state_dir=tmp_path), 'show version', 'synthetic', 0)
+    invalid = scope['probe'](types.SimpleNamespace(state_dir=tmp_path, device_section=""), 'show version', 'synthetic', 0)
     assert invalid == {'error':'agent returned malformed probe fields','reached_device':False}
     reply.clear()
     reply['raw_output_base64'] = 'opaque-private'
-    assert scope['probe'](types.SimpleNamespace(state_dir=tmp_path), 'show version', 'synthetic', 0) == invalid
+    assert scope['probe'](types.SimpleNamespace(state_dir=tmp_path, device_section=""), 'show version', 'synthetic', 0) == invalid
 
 
 # The pager prompt as the gateway recorded the device drawing it: newline, blank, --More--, blank.
@@ -433,3 +433,69 @@ def test_a_rejected_no_page_and_a_syntax_error_in_the_command_keep_the_note(monk
     reply, channel = run_probe(monkeypatch, {'no page': [b'no page\r\n^\r\nSYNTH#'], 'show nothing': [b'show nothing\r\n   ^\r\nSYNTH#']},
                                command='show nothing')
     assert reply['syntax_error'] is True and 'paging not switched off' in reply['note']
+
+
+def test_read_until_prompt_32mib_multi_chunk_completes_under_one_second(monkeypatch):
+    import time as stdlib_time
+    chunk = (b'0123456789abcdef' * 3 + b'0123456789abcd\r\n') * 1024  # 64 B * 1024 = 65536 B
+    assert len(chunk) == 65536
+    chunks = [chunk] * 512 + [b'SYNTH#']  # 32 MiB + final prompt
+    expected = chunk.decode('ascii') * 512 + 'SYNTH#'
+    channel = Channel(chunks)
+    clock = Clock()
+    perf_counter = stdlib_time.perf_counter
+    monkeypatch.setattr(agent.time, 'monotonic', clock.tick)
+    monkeypatch.setattr(agent.time, 'sleep', clock.sleep)
+    start = perf_counter()
+    out, complete = agent.read_until_prompt(
+        channel,
+        re.compile(r'(?:^|[\r\n])SYNTH#[ \t]*$'),
+        5,
+        quiet=0.05,
+    )
+    elapsed = perf_counter() - start
+    assert complete is True
+    assert out == expected
+    assert elapsed < 1.0, f'32 MiB read_until_prompt took {elapsed:.3f}s'
+
+
+def test_pager_erase_compatibility_across_tail_boundaries(monkeypatch):
+    large_a = (b'alpha-line-payload-0123456789\r\n' * 700)  # > 21 KiB (> _TAIL_COMPACT)
+    large_b = (b'bravo-line-payload-0123456789\r\n' * 700)  # > 21 KiB
+    erase_block = b'\b' * 10 + b' ' * 10 + b'\b' * 10
+    erase_rep = b'\b \b' * 10
+
+    # Pager split across chunks after tail compaction, then second large page + pager
+    ch_a = Channel(
+        [large_a, b' --Mo', b're-- '],
+        [
+            [erase_block[:9], erase_block[9:] + large_b + b' --More-- '],
+            [erase_rep[:6], erase_rep[6:] + b'final-line\r\nSYNTH#'],
+        ],
+    )
+    out_a, complete_a, raw_a = read(monkeypatch, ch_a)
+    assert complete_a is True
+    assert ch_a.sent == [' ', ' ']
+    assert out_a == large_a.decode() + large_b.decode() + 'final-line\r\nSYNTH#'
+    assert raw_a.count('--More--') == 2
+    assert erase_block.decode() in raw_a and erase_rep.decode() in raw_a
+
+    # Pager marker itself starts right inside the chunk that triggers compaction
+    ch_b = Channel(
+        [large_a + b' --Mo', b're-- '],
+        [[erase_block + b'after-boundary\r\nSYNTH#']],
+    )
+    out_b, complete_b, raw_b = read(monkeypatch, ch_b)
+    assert complete_b is True
+    assert ch_b.sent == [' ']
+    assert out_b == large_a.decode() + 'after-boundary\r\nSYNTH#'
+    assert '--More--' in raw_b
+
+
+def test_long_unbroken_line_does_not_falsely_match_prompt_or_pager(monkeypatch):
+    long_prefix = b'x' * 20000
+    ch = Channel([long_prefix + b'SYNTH#', b' --More--', b'\r\nSYNTH#'])
+    out, complete, raw = read(monkeypatch, ch)
+    assert complete is True
+    assert ch.sent == []
+    assert out == raw == (long_prefix + b'SYNTH# --More--\r\nSYNTH#').decode()

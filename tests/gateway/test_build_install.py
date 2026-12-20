@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import itertools
 import json
 import os
 import time
 
 from gateway import framework, prune
+from gateway.agent.jumphost_agent import stage_bytes
 
 from test_gateway import ALICE, _lease, _wait_done
 
@@ -111,6 +113,33 @@ def test_a_failed_upgrade_case_reports_fail_with_its_log_and_sessions(fake_env):
     assert folder.is_dir()
 
 
+def test_install_reports_structured_read_deadlines_only_for_the_affected_case(fake_env):
+    gw = fake_env["gateway"]
+    _upgrade_cases(fake_env["apv"])
+    submitted = _install(gw, _lease(gw), _request())
+    _wait_done(gw, ALICE, submitted["task_id"])
+    task = gw.state.task(submitted["task_id"])
+    base = framework.delivery_report_base(gw.cfg, task["staging_dir"])
+    case, other = submitted["case_ids"]
+    (base / case / "device.txt").write_bytes(
+        b"[IST_READ_UNTIL_TIMEOUT] expected='Rebooting' timeout=80 cmd='YES'\r\n"
+        b"[IST_READ_UNTIL_TIMEOUT] expected='Rebooting' timeout=60 cmd=''\r\n"
+        b"[IST_READ_UNTIL_TIMEOUT] expected='synthetic' timeout=2.5 cmd='show version'\r\n"
+        b"the word timeout or Rebooting in ordinary output is not a record\n"
+        b"[IST_READ_UNTIL_TIMEOUT] expected='Rebooting' timeout=1 cmd='YES' extra\n"
+        b"[IST_READ_UNTIL_TIMEOUT] expected='synthetic' timeout=2 cmd='private input'\n")
+    answer = gw.call(ALICE, "case_results", {"task_id": submitted["task_id"]})
+    rows = {item["case_id"]: item for item in answer["cases"]}
+    assert rows[case]["read_timeouts"] == [
+        {"seconds": 80, "reboot_confirmation": True, "version_read": False},
+        {"seconds": 60, "reboot_confirmation": True, "version_read": False},
+        {"seconds": 2.5, "reboot_confirmation": False, "version_read": True},
+        {"seconds": 2, "reboot_confirmation": False, "version_read": False},
+    ]
+    assert "read_timeouts" not in rows[other]
+    assert rows[case]["result"] == rows[other]["result"] == "PASS"
+
+
 def test_an_inconsistent_install_request_is_refused_at_admission_without_touching_the_bed(fake_env):
     gw = fake_env["gateway"]
     _upgrade_cases(fake_env["apv"])
@@ -139,6 +168,35 @@ def test_every_conf_device_needs_a_declared_upgrade_case(fake_env):
     refused = _install(gw, _lease(gw), _request())
     assert not refused["ok"] and "upgrade case 999999991" in refused["error"], refused
     assert refused["stage"] == "precheck" and refused["reached_device"] is False
+
+
+def test_upgrade_check_and_submission_require_the_same_device_mapping(fake_env, capsys):
+    from gateway.cexg import main
+
+    gw = fake_env["gateway"]
+    lease = _lease(gw)
+    path = fake_env["apv"] / "conf" / "bed.conf"
+    original = path.read_text(encoding="utf-8")
+    check = ["check", "--upgrade", "--config", str(fake_env["config"])]
+    capsys.readouterr()
+    path.write_text(original.replace("[comm]", "[comm]\nmarks = role%%one"), encoding="utf-8")
+    assert main(check) == 2
+    result = json.loads(capsys.readouterr().out)
+    assert {c["check"] for c in result["checks"] if not c["ok"]} == {"device_names", "upgrade_files"}
+    _upgrade_cases(fake_env["apv"])
+    for names in ("one", "one,one", "one,,two"):
+        path.write_text(original.replace("[comm]", f"[comm]\nmarks = role%%{names}"), encoding="utf-8")
+        assert main(check) == 2
+        result = json.loads(capsys.readouterr().out)
+        assert [c["check"] for c in result["checks"] if not c["ok"]] == ["device_names"]
+        refused = _install(gw, lease, _request())
+        assert not refused["ok"] and refused["stage"] == "precheck"
+        assert refused["reached_device"] is False
+    path.write_text(original.replace("[comm]", "[comm]\nmarks = role%%one,two"), encoding="utf-8")
+    assert main(check) == 0
+    assert json.loads(capsys.readouterr().out)["case_count"] == 2
+    assert not list(gw.cfg.staging_parent.glob(f"cex_*/{framework.INSTALL_DIR}"))
+    assert not gw.state.bed_busy()
 
 
 def test_a_repeated_install_request_is_never_launched_twice(fake_env):
@@ -216,6 +274,107 @@ def test_without_a_build_repository_the_runner_does_not_stage(fake_env):
     submitted = _install(gw, _lease(gw), _request())
     assert submitted["ok"] and submitted["image_staging"] is None, submitted
     assert "jumphost_agent.py" not in framework.task_paths(gw.cfg, submitted["task_id"])["runner"].read_text(encoding="utf-8")
+
+
+def test_pinned_image_failure_cannot_launch_a_device_case(fake_env):
+    settings = ('[upgrade]\nimage_source = "http://192.0.2.50/builds/"\n'
+                f'[upgrade.image_sha256]\n"{IMAGE}" = "{"1" * 64}"\n')
+    gw = _with_upgrade(fake_env, settings, "[env]\nserver231 = 127.0.0.1, files\n")
+    _upgrade_cases(fake_env["apv"])
+    lease = _lease(gw)
+    rejected = _install(gw, lease, _request(image="other-" + BUILD + ".click"))
+    assert not rejected["ok"] and rejected["stage"] == "precheck" and not rejected["reached_device"]
+    submitted = _install(gw, lease, _request())
+    assert submitted["ok"]
+    status = _wait_done(gw, ALICE, submitted["task_id"])
+    assert status["rc"] != 0
+    paths = framework.task_paths(gw.cfg, submitted["task_id"])
+    assert not paths["junit"].exists()
+    assert not (fake_env["apv"] / "fake_results.json").exists()
+
+
+def test_recovery_is_bound_to_the_exact_mixed_bed_and_cannot_release_workbooks(fake_env, monkeypatch):
+    from gateway.tools import mysql_safe_build
+    folder = _upgrade_cases(fake_env["apv"])
+    goal = mysql_safe_build(IMAGE.rsplit(".", 1)[0])
+    scripts = [hashlib.sha256((folder / f"{case}.py").read_bytes()).hexdigest()
+               for case in ("999999990", "999999991")]
+    request = _request(attempt=2)
+    digest = hashlib.sha256(base64.b64decode(request)).hexdigest()
+    settings = ('[upgrade]\nimage_source = "http://192.0.2.50/builds/"\n'
+                f'[upgrade.image_sha256]\n"{IMAGE}" = "{"1" * 64}"\n'
+                f'[upgrade.recovery]\nimage="{IMAGE}"\nbuilds=["OLD", "{goal}"]\n'
+                f'scripts={json.dumps(scripts)}\nrequest_sha256="{digest}"\n')
+    path = fake_env["apv"] / "conf" / "bed.conf"
+    path.write_text(path.read_text().replace("[comm]", "[comm]\nmarks = exec%%first,second"))
+    gw = _with_upgrade(fake_env, settings, "[env]\nserver231 = 127.0.0.1, files\n")
+    monkeypatch.setattr(framework, "device_reachable", lambda ip: True)
+    observed = ["OLD", goal]
+    monkeypatch.setattr(framework, "probe", lambda cfg, cmd, build, idx: {
+        "output": f"Software Version : {observed[idx]}\n", "reached_device": True})
+    lease = _lease(gw)
+    assert not _install(gw, lease, request)["ok"]
+    first = gw.call(ALICE, "env_prepare", lease)
+    assert first["ready"] is False
+    assert first["recovery"] == {"ready": True, "pending": [0], "target": goal, "request_sha256": digest}
+    assert not _install(gw, lease, _request(attempt=3))["ok"]
+    assert not _install(gw, lease, _request())["ok"]
+    assert not gw.call(ALICE, "case_submit", lease)["ok"]
+    assert not gw.call(ALICE, "env_prepare", {**lease, "services": ["missing"]})["recovery"]["ready"]
+    assert not _install(gw, lease, request)["ok"]
+    observed.reverse()
+    assert not gw.call(ALICE, "env_prepare", lease)["recovery"]["ready"]
+    observed.reverse()
+    assert gw.call(ALICE, "env_prepare", lease)["recovery"]["ready"]
+    assert gw.call(ALICE, "lease_release", lease)["released"]
+    lease = _lease(gw)
+    assert not _install(gw, lease, request)["ok"]
+    assert gw.call(ALICE, "env_prepare", lease)["recovery"]["ready"]
+    source = folder / "999999990.py"
+    original = source.read_bytes()
+    source.write_bytes(original + b"\n")
+    assert not _install(gw, lease, request)["ok"]
+    assert not gw.call(ALICE, "env_prepare", lease)["recovery"]["ready"]
+    source.write_bytes(original)
+    assert gw.call(ALICE, "env_prepare", lease)["recovery"]["ready"]
+    launches = []
+    monkeypatch.setattr(framework, "launch_install", lambda *args: launches.append(args[4]))
+    assert _install(gw, lease, request)["ok"]
+    assert not _install(gw, lease, request)["ok"]
+    assert not gw.call(ALICE, "env_prepare", lease)["recovery"]["ready"]
+    assert not _install(gw, lease, request)["ok"]
+    assert launches == [goal]
+
+
+def test_pinned_image_is_read_back_and_never_replaces_an_existing_file(tmp_path):
+    class Files:
+        lstat = staticmethod(os.lstat)
+        remove = staticmethod(os.remove)
+        rename = staticmethod(os.rename)
+
+        @staticmethod
+        def open(path, mode):
+            if mode == "rb":
+                return open(path, "rb")
+            assert mode == "wx"
+            out = open(path, "xb")
+            out.set_pipelined = lambda enabled: None
+            return out
+
+    target = tmp_path / IMAGE
+    payload = b"synthetic image"
+    expected = hashlib.sha256(payload).hexdigest()
+    stage = lambda b: stage_bytes(Files(), str(target), "synthetic", expected, lambda *a, **kw: io.BytesIO(b))
+    assert "error" in stage(b"wrong")
+    assert list(tmp_path.iterdir()) == []
+    assert stage(payload)["sha256"] == expected
+    assert target.read_bytes() == payload
+    target.chmod(0o600)
+    assert stage(b"unused")["status"] == "present"
+    target.write_bytes(b"prior image")
+    assert "error" in stage(payload)
+    assert target.read_bytes() == b"prior image" and target.stat().st_mode & 0o777 == 0o600
+    assert list(tmp_path.iterdir()) == [target]
 
 
 def test_a_build_repository_without_the_image_host_in_the_conf_is_refused_before_the_bed(fake_env):

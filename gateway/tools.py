@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import copy
 import json
 import hashlib
 import fcntl
@@ -22,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import console, framework, gates
+from .requirements import read_service, valid_upstream_target
 from .audit_chain import AuditChain
 from .auth import Caller, StaticSecretAuth  # noqa: F401 — Caller 在这里再导出，service 与测试从这里取
 from .config import GatewayConfig
@@ -37,9 +39,55 @@ _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 # 这类能接第二条命令、重定向写文件或在设备 shell 里展开的字符
 _PROBE_RE = re.compile(r"^(?:show|get)(?: +[A-Za-z0-9_.,:/@%+=*\"'-]+)* *$", re.IGNORECASE)
 _PROBE_MAX = 200
+_HEX64_RE = re.compile(r"^[a-f0-9]{64}$")
+_SRC_HEX64_RE = re.compile(r"^src:[a-f0-9]{64}$")
+_SERVICE_NAME_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
+
+
+def _service_ready_for_dispatch(reading: dict[str, Any]) -> bool:
+    """Return whether a service reading satisfies dispatch readiness without rewriting raw probe facts."""
+    if not isinstance(reading, dict) or reading.get("registered") is False:
+        return False
+    binding = reading.get("binding_sha256")
+    if not isinstance(binding, str) or not _HEX64_RE.fullmatch(binding):
+        return False
+    if reading.get("provisioned_in_task") is True:
+        if reading.get("ok") is not None or reading.get("available") is not None:
+            return False
+        upstream = reading.get("upstream")
+        if (not isinstance(upstream, dict) or upstream.get("registered") is False
+                or upstream.get("provisioned_in_task") is True):
+            return False
+        if "name" in reading and upstream.get("name") == reading.get("name"):
+            return False
+        up_binding = upstream.get("binding_sha256")
+        return (upstream.get("ok") is True and upstream.get("available") is True
+                and isinstance(up_binding, str) and bool(_HEX64_RE.fullmatch(up_binding)))
+    if reading.get("ok") is True and reading.get("available") is True:
+        return True
+    if reading.get("ok") is False and reading.get("available") is False:
+        rejection = reading.get("client_rejection")
+        if not isinstance(rejection, dict):
+            return False
+        resp_sha = rejection.get("response_sha256")
+        source = rejection.get("source")
+        apps = rejection.get("applications")
+        if (not isinstance(resp_sha, str) or not _HEX64_RE.fullmatch(resp_sha)
+                or ("response_sha256" in reading and reading.get("response_sha256") != resp_sha)
+                or not isinstance(source, str) or not _SRC_HEX64_RE.fullmatch(source)
+                or not isinstance(apps, list) or not 1 <= len(apps) <= 32
+                or any(not isinstance(p, str) or not _SERVICE_NAME_RE.fullmatch(p) for p in apps)
+                or len(set(apps)) != len(apps)):
+            return False
+        return True
+    return False
 
 
 class ToolError(RuntimeError):
+    pass
+
+
+class DeviceAuthenticationRefused(ToolError):
     pass
 
 
@@ -87,7 +135,8 @@ TOOL_SPECS: list[dict[str, Any]] = [
      "description": "Who holds the bed lease and whether a run is in progress.",
      "input_schema": _schema({}, [])},
     {"name": "env_prepare", "scope": "jumphost:run", "read_only": True,
-     "description": "Check the bed before running cases: framework files present, framework conf "
+     "description": "With services_only, read only the named registered services under the lease. This does not check job readiness. "
+                    "Check the bed before running cases: framework files present, framework conf "
                     "readable, devices reachable, the device's own build matches the gateway's "
                     "bundle build, destructive-command rules and credential literals available. "
                     "device_count is how many devices the framework conf lists (APV_0 .. "
@@ -98,6 +147,9 @@ TOOL_SPECS: list[dict[str, Any]] = [
                     "is refused; without it the result says build_checked=false. "
                     "Read-only; needs your lease.",
      "input_schema": _schema({**LEASE_PROPS,
+                              "services_only": {"type": "boolean"},
+                              "services": {"type": "array", "uniqueItems": True, "maxItems": 128,
+                                           "items": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$"}},
                               "device_build": {"type": "string", "description": "Build the "
                                                "cases were compiled for; must equal this bed's."}},
                              ["lease_id", "token"])},
@@ -177,7 +229,8 @@ TOOL_SPECS: list[dict[str, Any]] = [
                     "(reachability, VIP and trigger-host choice, real-server addresses) read it. "
                     "services lists the bed's standing services from the gateway config "
                     "({host, ip, proto, port, note}; proto is http/https/tcp/udp/dns; empty when "
-                    "none are configured). Cached on the gateway; refresh=true re-probes. Needs "
+                    "none are configured). observation.interfaces_sha256 binds all probed interfaces, "
+                    "including management addresses. Cached for this lease; refresh=true re-probes. Needs "
                     "your lease.",
      "input_schema": _schema({**LEASE_PROPS, "refresh": {"type": "boolean"}},
                              ["lease_id", "token"])},
@@ -200,7 +253,8 @@ TOOL_SPECS: list[dict[str, Any]] = [
 
 
 class Gateway:
-    def __init__(self, cfg: GatewayConfig, auth: StaticSecretAuth | None = None):
+    def __init__(self, cfg: GatewayConfig, auth: StaticSecretAuth | None = None, *, service_authorization=None):
+        self._service_authorization = service_authorization
         self.cfg = cfg
         self.state = StateStore(cfg.state_dir, cfg.lease_ttl_s)
         self.auth = auth or StaticSecretAuth.from_config(cfg)
@@ -210,6 +264,10 @@ class Gateway:
         self._literals: tuple[float, frozenset[str]] | None = None
         # The build env_prepare saw the devices report, by lease: the runner's --build (its result table) follows it.
         self._observed_builds: dict[str, str] = {}
+        self._topology_lease: str | None = None
+        self._recovery_lease: str | None = None
+        self._device_login_blocked = False
+        self._blocked_service_auth: set[str] = set()
         self.audit_path = cfg.state_dir / "audit.log"
         self._audit = AuditChain(self.audit_path)
         self._audit_delivery_lock = threading.Lock()
@@ -297,6 +355,7 @@ class Gateway:
                        request_id=args.get("request_id"),stage=stage,reached_device=reached,
                        reason=framework.redact(str(exc)[:500], secrets))
             return framework.redact({"ok": False, "error": str(exc), "stage":stage,"reached_device":reached,
+                                     **({"authentication_failed": True} if isinstance(exc, DeviceAuthenticationRefused) else {}),
                                      **({'request_record':'none'} if name in SUBMIT_TOOLS and not args.get('request_id') else {}),
                                      **({"problems": problems} if problems else {})}, secrets)
         finally:
@@ -519,6 +578,8 @@ class Gateway:
 
     def lease_release(self, caller: Caller, args: dict[str, Any]) -> dict[str, Any]:
         self.state.release(caller.subject, str(args.get("lease_id") or ""), args.get("token"))
+        if args.get("lease_id") == self._recovery_lease:
+            self._recovery_lease = None
         self._observed_builds.pop(str(args.get("lease_id") or ""), None)
         self.audit("lease_released", subject=caller.subject, lease_id=args.get("lease_id"))
         return {"released": True}
@@ -532,14 +593,78 @@ class Gateway:
         return status
 
     # ── 环境自检 ──────────────────────────────────────────
+    def _check_device_login(self) -> None:
+        if self._device_login_blocked or (self.cfg.pin_device_keys and (self.cfg.state_dir / 'device-login-refused').exists()):
+            raise DeviceAuthenticationRefused("device authentication was refused; check the device section before restarting the gateway")
+
+    def _device_probe(self, command: str, index: int) -> dict[str, Any]:
+        self._check_device_login()
+        reply = framework.probe(self.cfg, command, self.cfg.build, index)
+        if reply.get("authentication_failed") is True:
+            self._device_login_blocked = True
+            if self.cfg.pin_device_keys:
+                (self.cfg.state_dir / 'device-login-refused').touch(mode=0o600)
+            self._observed_builds.clear()
+            self._check_device_login()
+        return reply
+
+    def _read_one_service(self, name: str, registered: dict[str, dict[str, Any]],
+                          cache: dict[str, dict[str, Any]], *, allow_provisioned: bool = True) -> dict[str, Any]:
+        if name in cache:
+            return copy.deepcopy(cache[name])
+        service = registered.get(name)
+        if service is None:
+            reading: dict[str, Any] = {"name": name, "registered": False, "ok": False}
+        elif not allow_provisioned and service.get("provisioned_in_task") is True:
+            reading = {"name": name, "available": None, "ok": None}
+        elif service.get("auth_ref") in self._blocked_service_auth:
+            reading = {"name": name, "available": None, "ok": None}
+        else:
+            def read_upstream(upstream_name: str) -> dict[str, Any] | None:
+                target = registered.get(upstream_name)
+                if not valid_upstream_target(service, target):
+                    return None
+                return self._read_one_service(upstream_name, registered, cache, allow_provisioned=False)
+
+            reading = read_service(
+                service, self._service_authorization, cfg=self.cfg, device_probe=self._device_probe,
+                upstream_reader=read_upstream if service.get("provisioned_in_task") is True else None,
+            )
+            if reading.get("authenticated") is False and "auth_ref" in service:
+                self._blocked_service_auth.add(service["auth_ref"])
+        cache[name] = copy.deepcopy(reading)
+        return reading
+
+    def _read_services(self, names):
+        registered = {s["name"]: s for s in self.cfg.bed_services if "name" in s}
+        cache: dict[str, dict[str, Any]] = {}
+        return [self._read_one_service(name, registered, cache) for name in names]
+
     def env_prepare(self, caller: Caller, args: dict[str, Any]) -> dict[str, Any]:
         # 客户端按哪个构建编的用例：与设备自述的构建不符就不 ready（老客户端不带，照查但注明没核对）。床上装的构建
         # 以设备自述为准（build_install 之后就变了）；配置的 hub.build 只定框架登录设备用哪一段凭据。
+        resources = args.get("services", [])
+        if (not isinstance(resources, list) or len(resources) > 128 or
+                not all(isinstance(v, str) and re.fullmatch("[a-z][a-z0-9_.-]{0,63}", v) for v in resources)
+                or len(set(resources)) != len(resources)):
+            raise ToolError("services must be a list of distinct registered names")
+        if type(args.get("services_only", False)) is not bool:
+            raise ToolError("services_only must be boolean")
+        if args.get("services_only"):
+            if not resources or "device_build" in args:
+                raise ToolError("services_only needs at least one service and no device_build")
+            self._lease(caller, args)
+            with self.state.bed_lock() as locked:
+                if not locked:
+                    raise ToolError("bed busy: a run is in progress")
+                self._set_stage("precheck")
+                return {"services": self._read_services(resources)}
         wanted = args.get("device_build")
         build_checked = wanted not in (None, "")
         if build_checked and not mysql_safe_build(str(wanted)):
             raise ToolError(f"device_build {str(wanted)!r} is not a build name")
         lease = self._lease(caller, args)
+        self._recovery_lease = None
         self._set_stage('precheck')
         checks: list[dict[str, Any]] = []
 
@@ -553,7 +678,7 @@ class Gateway:
         try:
             parser = framework.read_conf(cfg)
             ips = framework.device_ips(parser)
-            framework.device_credentials(parser, cfg.build)
+            framework.device_credentials(parser, cfg.build, cfg.device_section)
             add("framework_conf", bool(ips), f"{len(ips)} device(s) in conf: "
                 + ", ".join(f"APV_{i}" for i in range(len(ips))))
             # hub 结果解析按 conf 顺序把 runner 日志行归到 APV_<i>：IP 按 conf 原顺序交出，
@@ -580,6 +705,9 @@ class Gateway:
             add("credential_literals", False, str(exc))
         probe_spec = (grammar.get("bed_probes") or {}).get("build") or {}
         reported = None
+        builds = []
+        login_bindings: list[bool] = []
+        self._observed_builds.pop(lease["lease_id"], None)
         if ips and probe_spec.get("cmd") and probe_spec.get("extract"):
             self._set_stage('bed_busy')
             with self.state.bed_lock() as locked:
@@ -587,37 +715,74 @@ class Gateway:
                     add("device_build", False, "bed busy (a run is in progress)")
                 else:
                     self._set_stage("probe")
-                    out = framework.probe(cfg, str(probe_spec["cmd"]), cfg.build, 0)
-                    self._progress.reached |= bool(out.get("reached_device"))
-                    match = re.search(str(probe_spec["extract"]), out.get("output") or "")
-                    if match is None:
-                        add("device_build", False, out.get("error") or "build not found in output")
-                    else:
-                        reported = mysql_safe_build(match.group(1).strip())
-                        family = framework.credential_sections(parser, reported) == \
-                            framework.credential_sections(parser, cfg.build)
-                        asked = not build_checked or mysql_safe_build(str(wanted)) == reported
-                        add("device_build", family and asked,
-                            f"device reports {reported}"
-                            + ("" if family else f", which the framework logs into with other credentials than the "
-                               f"gateway's {cfg.build}")
+                    for index in range(len(ips)):
+                        out = self._device_probe(str(probe_spec["cmd"]), index)
+                        self._progress.reached |= bool(out.get("reached_device"))
+                        complete = not ("error" in out or out.get("syntax_error") or out.get("truncated")
+                                        or out.get("reached_device") is False)
+                        match = re.search(str(probe_spec["extract"]), out.get("output") or "") if complete else None
+                        if cfg.recovery and match and (out.get("reached_device") is not True or
+                                re.compile(str(probe_spec["extract"])).search(out["output"], match.end())):
+                            match = None
+                        observed = mysql_safe_build(match.group(1).strip()) if match else None
+                        builds.append({"device_index": index, "build": observed})
+                        if not observed:
+                            add("device_build", False, out.get("error") or "build not found in output")
+                            break
+                        family = framework.credential_sections(parser, observed) == [framework.device_section(parser, cfg.build, cfg.device_section)]
+                        login_bindings.append(family)
+                        asked = not build_checked or mysql_safe_build(str(wanted)) == observed
+                        add("device_build", family and asked and observed == builds[0]["build"],
+                            f"device {index} reports {observed}"
+                            + ("" if family else f", which the framework logs into with other credentials than the gateway's {cfg.build}")
                             + ("" if asked else f", not the client's {mysql_safe_build(str(wanted))}"))
-                        if family:
-                            # The runner names its result table after the build the devices run.
+                    if len(builds) == len(ips) and all(b["build"] == builds[0]["build"] for b in builds):
+                        reported = builds[0]["build"]
+                        if reported and all(c["ok"] for c in checks):
                             self._observed_builds[lease["lease_id"]] = reported
         else:
             add("device_build", False, "no bed_probes.build in the bundle grammar")
-        out = {"ready": all(c["ok"] for c in checks), "checks": checks,
+        readings = []
+        if resources:
+            with self.state.bed_lock() as locked:
+                if not locked:
+                    raise ToolError("bed busy: a run is in progress")
+                readings = self._read_services(resources)
+            for reading in readings:
+                add("service", _service_ready_for_dispatch(reading), reading["name"])
+        out = {"ready": all(c["ok"] for c in checks), "checks": checks, "device_builds": builds,
+               **({"services": readings} if resources else {}),
                "build_checked": build_checked, "device_count": len(ips),
                **({"device_build": reported} if reported else {}),
                "stage":self._progress.stage,"reached_device":self._progress.reached}
         # conf 读不到就没有 conf 字段：空数组会冒充“读到了、零台设备”
         if conf is not None:
             out["conf"] = conf
+        if cfg.recovery:
+            # A partial installation can never qualify a bed for normal work. Check the
+            # separately pinned request and every observed position, including unchanged ones.
+            goal = mysql_safe_build(cfg.recovery.image.rsplit(".", 1)[0])
+            actual = tuple(row["build"] for row in builds)
+            pending = [i for i, build in enumerate(actual) if build is not None and build != goal]
+            bound = (not build_checked and len(ips) == len(actual) == len(login_bindings)
+                     and all(login_bindings) and actual == cfg.recovery.builds
+                     and goal in actual and bool(pending)
+                     and not self.state.has_task_digest(INSTALL_MODULE, cfg.recovery.request_sha256)
+                     and all(c["ok"] for c in checks if c["check"] != "device_build"))
+            if bound:
+                _, inventory = framework.upgrade_inventory(cfg)
+                bound = all(c["ok"] for c in inventory)
+            out["recovery"] = {"ready": bound, "pending": pending, "target": goal,
+                               "request_sha256": cfg.recovery.request_sha256}
+            if bound:
+                self._recovery_lease = lease["lease_id"]
         return out
 
     # ── 上机 ──────────────────────────────────────────────
     def case_submit(self, caller: Caller, args: dict[str, Any]) -> dict[str, Any]:
+        self._check_device_login()
+        if self.cfg.recovery:
+            raise ToolError("this gateway only accepts the registered installation recovery")
         try:
             data = base64.b64decode(str(args.get("xlsx_b64") or ""), validate=True)
         except (binascii.Error, ValueError):
@@ -626,7 +791,11 @@ class Gateway:
         lease = self._lease(caller, args)
         self._set_stage("precheck")
         frozen = gates.freeze(data)
-        device_count = len(framework.device_ips(framework.read_conf(self.cfg)))
+        if frozen.managed_execution is not None and not args.get("request_id"):
+            raise ToolError("managed execution requires request_id")
+        parser = framework.read_conf(self.cfg)
+        framework.device_section(parser, self.cfg.build, self.cfg.device_section)
+        device_count = len(framework.device_ips(parser))
         gates.check(frozen, grammar=self.grammar(), credential_literals=self.credential_literals(),
                     device_count=device_count)
         submit = framework.safe(frozen.autoids[0], "autoid")
@@ -636,6 +805,7 @@ class Gateway:
             raise ToolError("bed busy: another run or device operation is in progress")
         try:
             # 冻结、取规则、抽凭据字面量可能要几十秒：租约在这期间过期或被接管，就不能再上机
+            self._check_device_login()
             lease = self._lease(caller, args)
             self._set_stage("staging")
             task_id = f"cex_{random_secrets.token_hex(16)}"
@@ -645,7 +815,7 @@ class Gateway:
             self.state.record_task(
                 task_id=task_id, lease_id=lease["lease_id"], token=lease["token"],
                 holder=caller.subject, module=module, autoid=submit, build=build,
-                case_ids=list(frozen.autoids), xlsx_sha256=frozen.sha256,
+                case_ids=list(frozen.autoids), xlsx_sha256=frozen.sha256, managed_execution=frozen.managed_execution,
                 staging_dir=staged["staging_dir"], deliver_epoch=deliver_epoch,
                 created_at=time.time(), request_id=args.get("request_id"))
             if args.get('request_id'):
@@ -661,6 +831,7 @@ class Gateway:
                 "submit_autoid": submit, "module": module}
 
     def build_install(self, caller: Caller, args: dict[str, Any]) -> dict[str, Any]:
+        self._check_device_login()
         try:
             data = base64.b64decode(str(args.get("install_b64") or ""), validate=True)
             request = json.loads(data.decode("utf-8"))
@@ -684,20 +855,32 @@ class Gateway:
         digest = hashlib.sha256(data).hexdigest()
         lease = self._lease(caller, args)
         self._set_stage("precheck")
-        cases = framework.upgrade_case_files(self.cfg, len(framework.device_ips(framework.read_conf(self.cfg))))
+        recovery = self.cfg.recovery
+        if recovery and (attempt is None or attempt < 2 or image != recovery.image
+                         or digest != recovery.request_sha256 or lease["lease_id"] != self._recovery_lease):
+            raise ToolError("installation recovery does not match the request and current lease observations")
+        cases, checks = framework.upgrade_inventory(self.cfg)
+        problems = [check["error"] for check in checks if not check["ok"]]
+        if problems:
+            raise framework.FrameworkError("; ".join(problems))
         stage = framework.stage_request(self.cfg, image)
         self._set_stage("bed_busy")
         fd = self.state.try_bed_lock()
         if fd is None:
             raise ToolError("bed busy: another run or device operation is in progress")
         try:
+            self._check_device_login()
             lease = self._lease(caller, args)
+            if recovery:
+                if self._recovery_lease != lease["lease_id"] or self.state.has_task_digest(INSTALL_MODULE, digest):
+                    raise ToolError("installation recovery observations are no longer current")
+                self._recovery_lease = None
             self._set_stage("staging")
             task_id = f"cex_{random_secrets.token_hex(16)}"
             staged = framework.stage_install(self.cfg, task_id, data, digest, cases)
             deliver_epoch = time.time()
             case_ids = [case for case, _ in cases]
-            runner_build = self._runner_build(lease)
+            runner_build = mysql_safe_build(recovery.image.rsplit(".", 1)[0]) if recovery else self._runner_build(lease)
             self.state.record_task(
                 task_id=task_id, lease_id=lease["lease_id"], token=lease["token"],
                 holder=caller.subject, module=INSTALL_MODULE, autoid=case_ids[0], build=runner_build,
@@ -766,6 +949,10 @@ class Gateway:
             # （0.4.7）：框架日志只记发出的命令，核验方要从会话里看“通过”是否建立在被设备拒绝的命令上
             if base is not None:
                 case["sessions"] = framework.case_sessions(base, case_id)
+                if task["module"] == INSTALL_MODULE and framework.is_install_staging(self.cfg, task["staging_dir"]):
+                    timeouts = framework.install_read_timeouts(case["sessions"])
+                    if timeouts:
+                        case["read_timeouts"] = timeouts
             cases.append(case)
         if "error" in queried:
             channel = "query_error"
@@ -804,7 +991,7 @@ class Gateway:
             if not locked:
                 raise ToolError("bed busy: a run is in progress")
             self._set_stage('probe')
-            result = framework.probe(self.cfg, command.strip(), self.cfg.build, index)
+            result = self._device_probe(command.strip(), index)
         self._set_stage("probe")
         self._progress.reached = bool(result.get("reached_device"))
         if "error" in result:
@@ -814,25 +1001,32 @@ class Gateway:
     def bed_topology(self, caller: Caller, args: dict[str, Any]) -> dict[str, Any]:
         from . import bed
 
-        self._lease(caller, args)
+        lease = self._lease(caller, args)
+        self._set_stage("probe")
+        self._check_device_login()
+        framework.device_section(framework.read_conf(self.cfg), self.cfg.build, self.cfg.device_section)
         cache = self.cfg.state_dir / "bed_topology.json"
         # 常驻服务清单来自网关配置，不进探测缓存：改了配置下一次调用就看得到
-        services = {"services": [dict(item) for item in self.cfg.bed_services]}
-        if not args.get("refresh"):
+        services = {"services": [{k:v for k,v in item.items() if k not in ("auth_ref", "device_index", "tls_ca_sha256", "clear_data", "provisioned_in_task", "upstream")} for item in self.cfg.bed_services]}
+        if not args.get("refresh") and self._topology_lease == lease["lease_id"]:
             try:
                 return {**json.loads(cache.read_text(encoding="utf-8")), **services}
             except (OSError, ValueError):
                 pass
         def topology_probe(index):
             self._set_stage('probe')
-            result = framework.probe(self.cfg,'show ip address',self.cfg.build,index)
+            result = self._device_probe('show ip address', index)
             self._progress.reached |= bool(result.get('reached_device'))
+            if (result.get("reached_device") is not True or "error" in result
+                    or result.get("syntax_error") or result.get("truncated")):
+                return ""
             return result.get('output') or ''
         self._set_stage('bed_busy')
         with self.state.bed_lock() as locked:
             if not locked:
                 raise ToolError("bed busy: a run is in progress")
             self._set_stage('probe')
+            self._topology_lease = None
             try:
                 result = bed.collect(
                     self.cfg,
@@ -841,9 +1035,10 @@ class Gateway:
                     reachable=framework.device_reachable)
             except framework.FrameworkError as exc:
                 raise ToolError(str(exc)) from None
-        tmp = cache.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, cache)
+            tmp = cache.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, cache)
+            self._topology_lease = lease["lease_id"]
         self.audit("bed_topology", subject=caller.subject, sha256=result["sha256"],
                           devices=len(result["topology"].get("devices") or []))
         return {**result, **services}
@@ -899,7 +1094,8 @@ class Gateway:
                                             caller.subject, lease["lease_id"])
         self._set_stage('initialization')
         parser = framework.read_conf(self.cfg)
-        creds = framework.device_credentials(parser, self.cfg.build)
+        self._check_device_login()
+        creds = framework.device_credentials(parser, self.cfg.build, self.cfg.device_section)
         results = []
         self._set_stage('bed_busy')
         with self.state.bed_lock() as locked:
