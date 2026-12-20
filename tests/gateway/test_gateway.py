@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import os
 import signal
@@ -17,6 +18,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zipfile
 
 import pytest
 
@@ -118,6 +120,21 @@ def test_gates_freeze_and_reject(tmp_path):
     for junk in (b"", b"not a zip", good[:200]):
         with pytest.raises(gates.GateError):
             gates.freeze(junk)
+
+
+def test_a_workbook_larger_than_32_mib_is_frozen(tmp_path):
+    good = make_workbook(tmp_path / "g.xlsx", [
+        ("202609240000000001", "APV_1", "cmd_config", "slb real http r1 10.0.0.1 80")])
+    out = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(good)) as source, zipfile.ZipFile(out, "w") as padded:
+        for info in source.infolist():
+            padded.writestr(info, source.read(info.filename))
+        # A member the workbook does not use, stored as it is so that the archive itself passes 32 MiB.
+        padded.writestr(zipfile.ZipInfo("docProps/padding.bin"), os.urandom(33 * 1024 * 1024),
+                        compress_type=zipfile.ZIP_STORED)
+    big = out.getvalue()
+    assert len(big) > 32 * 1024 * 1024
+    assert gates.freeze(big).autoids == ("202609240000000001",)
 
 
 # ── 全流程 ────────────────────────────────────────────────────────────

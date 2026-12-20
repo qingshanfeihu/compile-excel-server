@@ -32,7 +32,7 @@ from .vendor.cex_core.scan_destructive import (
     scan_lines,
 )
 
-MAX_XLSX_BYTES = 32 * 1024 * 1024
+MAX_XLSX_BYTES = 128 * 1024 * 1024
 MAX_ROWS = 20000
 MAX_COLUMNS = 64
 SENTINEL_AUTOID = "999999999999999"
