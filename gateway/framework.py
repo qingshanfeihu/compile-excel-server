@@ -710,6 +710,48 @@ def _file_frame(command: str, reply: dict[str, Any]) -> dict[str, Any] | None:
     return {"path": match[1], "bytes": len(frame[1]), "sha256": hashlib.sha256(frame[1]).hexdigest()}
 
 
+# The bed hosts a probe_show can read, by the device_index that follows the devices. The names are the keys of
+# the framework conf's [env] section.
+HOST_PROBE_MAP: dict[int, str] = {
+    2: "clientc",
+    3: "clientd",
+    4: "cliente",
+    5: "routera",
+    6: "routerb",
+    7: "server213",
+    8: "server231",
+    9: "server232",
+}
+
+
+def host_probe(cfg: GatewayConfig, command: str, device_index: int) -> dict[str, Any]:
+    """Run one read-only Linux line on a bed host through the agent, with the host key pinned.
+
+    The caller has already checked the line against its read-only allow-list; the agent logs in with the
+    framework's own host credentials and never sends them anywhere else."""
+    host_key = HOST_PROBE_MAP.get(device_index)
+    if host_key is None:
+        raise FrameworkError(f"device_index {device_index} is not a bed host")
+    parser = read_conf(cfg)
+    if not parser.has_option("env", host_key):
+        raise FrameworkError(f"host {host_key} (device_index {device_index}) is not in framework conf [env]")
+    ip = parser.get("env", host_key).strip()
+    reply = agent_call(cfg, {"op": "host_probe", "host": host_key, "ip": ip, "command": command,
+                             "apv_src": str(cfg.apv_src),
+                             "pins": str(cfg.state_dir / "bed_host_key_pins.json")}, timeout=60)
+    text_fields = ("command", "host", "output", "note", "error", "stderr")
+    flag_fields = ("reached_device", "truncated")
+    valid = isinstance(reply, dict) and ('output' in reply or 'error' in reply) and all(
+        key not in reply or isinstance(reply[key], str) for key in text_fields
+    ) and all(key not in reply or isinstance(reply[key], bool) for key in flag_fields)
+    if not valid:
+        return {"error": "agent returned malformed host probe fields", "reached_device": False}
+    result = {key: scrub_text(reply[key]) for key in text_fields if key in reply}
+    result.update({key: reply[key] for key in flag_fields if key in reply})
+    result["reached_device"] = result.get("reached_device") is True
+    return result
+
+
 def probe(cfg: GatewayConfig, command: str, build: str, device_index: int) -> dict[str, Any]:
     parser = read_conf(cfg)
     ips = device_ips(parser)

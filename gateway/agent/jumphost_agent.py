@@ -642,7 +642,94 @@ def op_stage_image(req):
         transport.close()
 
 
-OPS = {"results": op_results, "probe": op_probe, "hosts": op_hosts, "stage_image": op_stage_image}
+def op_host_probe(req):
+    """Run one validated read-only Linux command on a bed host via SSH with host-key pinning."""
+    import hashlib
+    import os
+    import socket
+    import paramiko
+
+    cmd = str(req.get("command") or "").strip()
+    ip = str(req.get("ip") or "").strip()
+    host = str(req.get("host") or ip)
+    user, password = framework_credentials(req["apv_src"])
+    pins_path = req.get("pins") or ""
+    try:
+        with open(pins_path) as fh:
+            pins = json.load(fh)
+    except (IOError, OSError, ValueError):
+        pins = {}
+    transport = None
+    reached = False
+    try:
+        sock = socket.create_connection((ip, 22), timeout=10)
+        transport = paramiko.Transport(sock)
+        transport.start_client(timeout=10)
+        key = transport.get_remote_server_key()
+        fingerprint = key.get_name() + ":" + hashlib.sha256(key.asbytes()).hexdigest()
+        pinned = pins.get(ip)
+        if pinned and pinned != fingerprint:
+            return {"error": "host_key_mismatch", "host": host, "reached_device": False}
+        transport.auth_password(user, password)
+        reached = True
+        pins.setdefault(ip, fingerprint)
+        if pins_path:
+            tmp = pins_path + ".tmp"
+            with open(tmp, "w") as fh:
+                json.dump(pins, fh, sort_keys=True)
+            os.replace(tmp, pins_path)
+        chan = transport.open_session(timeout=10)
+        chan.settimeout(25)
+        chan.exec_command(cmd)
+        max_bytes = 262144
+        chunks = []
+        err_chunks = []
+        total = 0
+        truncated = False
+        deadline = time.monotonic() + 25.0
+        while time.monotonic() < deadline:
+            got = False
+            if chan.recv_ready():
+                data = chan.recv(65536)
+                if data:
+                    got = True
+                    if total + len(data) > max_bytes:
+                        chunks.append(data[:max(0, max_bytes - total)])
+                        truncated = True
+                        break
+                    chunks.append(data)
+                    total += len(data)
+            if chan.recv_stderr_ready():
+                edata = chan.recv_stderr(65536)
+                if edata:
+                    got = True
+                    if total + len(edata) <= max_bytes:
+                        err_chunks.append(edata)
+                        total += len(edata)
+                    else:
+                        truncated = True
+            if chan.exit_status_ready() and not chan.recv_ready() and not chan.recv_stderr_ready():
+                break
+            if not got:
+                time.sleep(0.05)
+        else:
+            truncated = True
+        out_text = b"".join(chunks).decode("utf-8", "replace")
+        err_text = b"".join(err_chunks).decode("utf-8", "replace")
+        combined = out_text if not err_text else (out_text + ("\n" if out_text and not out_text.endswith("\n") else "") + err_text)
+        res = {"command": cmd, "host": host, "output": combined, "reached_device": True}
+        if truncated:
+            res["truncated"] = True
+        return res
+    except Exception as exc:
+        return {"error": "%s: %s" % (type(exc).__name__, exc), "host": host, "reached_device": reached}
+    finally:
+        if transport is not None:
+            transport.close()
+
+
+OPS = {"results": op_results, "probe": op_probe, "host_probe": op_host_probe, "hosts": op_hosts,
+       "stage_image": op_stage_image}
 
 
 def main():

@@ -38,7 +38,451 @@ _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 # probe_show：只许 show/get 开头的一行，参数只用这些字符——没有 | ; & ` $ < > \ 换行
 # 这类能接第二条命令、重定向写文件或在设备 shell 里展开的字符
 _PROBE_RE = re.compile(r"^(?:show|get)(?: +[A-Za-z0-9_.,:/@%+=*\"'-]+)* *$", re.IGNORECASE)
-_PROBE_MAX = 200
+_PROBE_MAX = 400
+
+# probe_show on a bed host (device_index 2-9 beyond the devices): one Linux line made only of the programs and
+# options below, so that what reaches a bed host can only read. The Hub checks the same lines before it sends them.
+_RO_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_RO_SIMPLE = frozenset((
+    "cat", "head", "tail", "grep", "egrep", "fgrep", "wc", "ls", "stat",
+    "file", "du", "df", "free", "ps", "uptime", "uname", "id", "whoami",
+    "which", "ss", "netstat", "cut", "tr",
+))
+_RO_SPECIAL = frozenset((
+    "date", "hostname", "ip", "ifconfig", "arp", "awk", "sort", "uniq",
+    "sed", "find", "curl", "nghttp", "h2load", "openssl",
+))
+_RO_IP_FLAGS = frozenset((
+    "-4", "-6", "-o", "-oneline", "-s", "-stat", "-stats", "-br", "-brief",
+    "-d", "-details", "-j", "-json", "-r", "-resolve", "-c", "-color",
+))
+_RO_IP_OBJECTS = frozenset(("addr", "address", "route", "link", "neigh"))
+_RO_IP_MUTATING = frozenset((
+    "add", "del", "delete", "set", "change", "chg", "replace", "rep",
+    "flush", "append", "prepend", "save", "restore", "monitor",
+))
+_RO_HOSTNAME_FLAGS = frozenset((
+    "-f", "--fqdn", "--long", "-s", "--short", "-i", "--ip-address",
+    "-I", "--all-ip-addresses", "-d", "--domain", "-a", "--alias",
+    "-A", "--all-fqdns", "-y", "--yp", "--nis",
+))
+_RO_OPENSSL_VER_FLAGS = frozenset(("-a", "-v", "-b", "-o", "-f", "-p", "-d", "-e", "-m", "-r"))
+_RO_OPENSSL_X509_FORBIDDEN = frozenset((
+    "-out", "-signkey", "-CA", "-CAkey", "-CAcreateserial", "-CAserial",
+    "-req", "-key", "-clrext", "-addtrust", "-addreject", "-setalias",
+    "-clrtrust", "-clrreject",
+))
+
+
+def _sed_expression_problem(expr):
+    """Refuse every sed command but the printing, deleting, quitting, branching and substituting ones.
+
+    The script is read command by command (addresses first), so a w, W, e, r or R command is found after an
+    address as well, and a substitution's e, w and W flags are refused. Only s and y take a delimited body."""
+    n = len(expr)
+    pos = [0]
+
+    def skip_delimited(delim):
+        while pos[0] < n:
+            if expr[pos[0]] == "\\":
+                pos[0] += 2
+                continue
+            if expr[pos[0]] == delim:
+                pos[0] += 1
+                return True
+            pos[0] += 1
+        return False
+
+    while pos[0] < n:
+        while pos[0] < n and expr[pos[0]] in " \t;":
+            pos[0] += 1
+        if pos[0] >= n:
+            break
+        # optional addresses: numbers, $, ~, +, commas, /regex/, \cregexc, and !
+        while pos[0] < n:
+            ch = expr[pos[0]]
+            if ch in "0123456789$,~+":
+                pos[0] += 1
+            elif ch == "/":
+                pos[0] += 1
+                if not skip_delimited("/"):
+                    return "sed regex address is not closed"
+            elif ch == "\\" and pos[0] + 1 < n:
+                delim = expr[pos[0] + 1]
+                pos[0] += 2
+                if not skip_delimited(delim):
+                    return "sed regex address is not closed"
+            elif ch in " \t!":
+                pos[0] += 1
+            else:
+                break
+        if pos[0] >= n:
+            break
+        cmd = expr[pos[0]]
+        if cmd in "{};":
+            pos[0] += 1
+            continue
+        if cmd in "sy":
+            pos[0] += 1
+            if pos[0] >= n:
+                return "sed substitution is incomplete"
+            delim = expr[pos[0]]
+            pos[0] += 1
+            if not skip_delimited(delim) or not skip_delimited(delim):
+                return "sed substitution is not closed"
+            if cmd == "s":
+                while pos[0] < n and expr[pos[0]] not in ";}\n":
+                    if expr[pos[0]] in "ewW":
+                        return "sed substitution flags e, w and W are forbidden"
+                    pos[0] += 1
+            continue
+        if cmd in "pPdDqQnNlxhHgG=":
+            pos[0] += 1
+            while pos[0] < n and expr[pos[0]] in "0123456789 ":
+                pos[0] += 1
+            continue
+        if cmd in ":btT":
+            pos[0] += 1
+            while pos[0] < n and expr[pos[0]] not in ";}":
+                pos[0] += 1
+            continue
+        return "sed command %r is not a read-only command" % cmd
+    return None
+
+
+def _readonly_linux_problem(cmd):
+    if not isinstance(cmd, str):
+        return "command must be a string"
+    text = cmd.strip()
+    if not text:
+        return "command is empty"
+    if _RO_CONTROL_RE.search(text):
+        return "control characters or newlines are forbidden"
+    segments = []
+    current = []
+    word = []
+    has_word = False
+    expect_cmd = True
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in (" ", "\t"):
+            if has_word:
+                current.append("".join(word))
+                word = []
+                has_word = False
+            i += 1
+            continue
+        if ch == "'":
+            has_word = True
+            end = text.find("'", i + 1)
+            if end < 0:
+                return "unclosed single quote"
+            word.append(text[i + 1:end])
+            i = end + 1
+            expect_cmd = False
+            continue
+        if ch == '"':
+            has_word = True
+            i += 1
+            closed = False
+            while i < n:
+                c = text[i]
+                if c == "\\":
+                    if i + 1 >= n:
+                        return "trailing backslash"
+                    word.append(text[i + 1])
+                    i += 2
+                    continue
+                if c == '"':
+                    closed = True
+                    i += 1
+                    break
+                if c == "`" or (c == "$" and i + 1 < n and text[i + 1] == "("):
+                    return "command substitution is forbidden"
+                word.append(c)
+                i += 1
+            if not closed:
+                return "unclosed double quote"
+            expect_cmd = False
+            continue
+        if ch == "\\":
+            if i + 1 >= n:
+                return "trailing backslash"
+            has_word = True
+            word.append(text[i + 1])
+            i += 2
+            expect_cmd = False
+            continue
+        if not has_word and text[i:i + 4] == "2>&1":
+            nxt = text[i + 4:i + 5]
+            if nxt in ("", " ", "\t", "|", ";") or text[i + 4:i + 6] == "&&":
+                if not current:
+                    return "2>&1 must follow a command"
+                i += 4
+                continue
+            return "redirection other than 2>&1 is forbidden"
+        if ch == "`" or (ch == "$" and i + 1 < n and text[i + 1] == "("):
+            return "command substitution is forbidden"
+        if ch in ("(", ")", "{", "}"):
+            return "subshell or brace group is forbidden"
+        if ch in (">", "<"):
+            return "redirection is forbidden"
+        if ch == "&":
+            if i + 1 < n and text[i + 1] == "&":
+                if has_word:
+                    current.append("".join(word))
+                    word = []
+                    has_word = False
+                if not current:
+                    return "empty command segment"
+                segments.append(current)
+                current = []
+                expect_cmd = True
+                i += 2
+                continue
+            return "background & or &> is forbidden"
+        if ch == "|":
+            if i + 1 < n and text[i + 1] == "&":
+                return "|& is forbidden"
+            if has_word:
+                current.append("".join(word))
+                word = []
+                has_word = False
+            if not current:
+                return "empty pipeline segment"
+            segments.append(current)
+            current = []
+            expect_cmd = True
+            i += 2 if (i + 1 < n and text[i + 1] == "|") else 1
+            continue
+        if ch == ";":
+            if i + 1 < n and text[i + 1] == ";":
+                return ";; is forbidden"
+            if has_word:
+                current.append("".join(word))
+                word = []
+                has_word = False
+            if not current:
+                return "empty command segment"
+            segments.append(current)
+            current = []
+            expect_cmd = True
+            i += 1
+            continue
+        if not has_word and ch == "#":
+            return "shell comment is forbidden"
+        has_word = True
+        word.append(ch)
+        expect_cmd = False
+        i += 1
+    if expect_cmd and not has_word and not current:
+        return "trailing separator"
+    if has_word:
+        current.append("".join(word))
+    if not current:
+        return "empty command segment"
+    segments.append(current)
+    for seg in segments:
+        prog, args = seg[0], seg[1:]
+        if not prog or "=" in prog or "/" in prog:
+            return "command must be a bare whitelisted program name: %r" % prog
+        if prog in _RO_SIMPLE:
+            continue
+        if prog not in _RO_SPECIAL:
+            return "program not in read-only allowlist: %s" % prog
+        if prog == "ip":
+            idx = 0
+            while idx < len(args) and args[idx].startswith("-"):
+                if args[idx] in _RO_IP_FLAGS or args[idx].startswith("-color="):
+                    idx += 1
+                else:
+                    return "ip option not allowed: %s" % args[idx]
+            if idx >= len(args) or args[idx] not in _RO_IP_OBJECTS:
+                return "ip only allows addr/address/route/link/neigh"
+            rest = args[idx + 1:]
+            if rest:
+                if any(tok in _RO_IP_MUTATING for tok in rest):
+                    return "mutating ip subcommand forbidden"
+                if rest[0] not in ("show", "list", "dev"):
+                    return "ip subcommand must be show/list/dev"
+        elif prog == "ifconfig":
+            if len(args) > 1 or (len(args) == 1 and args[0] not in ("-a", "-s") and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:@-]*", args[0])):
+                return "ifconfig only allows bare or single interface read"
+        elif prog == "arp":
+            for a in args:
+                if a == "--":
+                    break
+                if a in ("--set", "--delete", "--file") or (a.startswith("-") and not a.startswith("--") and any(c in a[1:] for c in "sdf")):
+                    return "mutating arp option forbidden: %s" % a
+        elif prog == "date":
+            end_opts = False
+            idx = 0
+            while idx < len(args):
+                a = args[idx]
+                if not end_opts and a == "--":
+                    end_opts = True
+                elif not end_opts and a.startswith("--"):
+                    if a == "--set" or a.startswith("--set=") or a == "--file" or a.startswith("--file="):
+                        return "date option forbidden: %s" % a
+                    if a in ("--date", "--reference"):
+                        idx += 1
+                elif not end_opts and a.startswith("-") and len(a) > 1:
+                    for k, f in enumerate(a[1:]):
+                        if f in ("s", "f"):
+                            return "date option forbidden: %s" % a
+                        if f == "I":
+                            break
+                        if f in ("d", "r"):
+                            if k == len(a) - 2:
+                                idx += 1
+                            break
+                elif not a.startswith("+"):
+                    return "setting date is forbidden"
+                idx += 1
+        elif prog == "hostname":
+            if any(a not in _RO_HOSTNAME_FLAGS for a in args):
+                return "hostname only allows read-only flags"
+        elif prog == "sort":
+            for a in args:
+                if a == "--":
+                    break
+                if a in ("-o", "--output") or a.startswith("--output=") or a.startswith("--compress-program") or (a.startswith("-") and not a.startswith("--") and "o" in a[1:]):
+                    return "sort write/exec option forbidden"
+        elif prog == "uniq":
+            pos = 0
+            end_opts = False
+            idx = 0
+            while idx < len(args):
+                a = args[idx]
+                if not end_opts and a == "--":
+                    end_opts = True
+                elif not end_opts and a.startswith("-") and len(a) > 1:
+                    if a in ("-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars"):
+                        idx += 1
+                else:
+                    pos += 1
+                    if pos > 1:
+                        return "uniq output file forbidden"
+                idx += 1
+        elif prog == "sed":
+            has_quiet = False
+            scripts = []
+            explicit = False
+            end_opts = False
+            idx = 0
+            while idx < len(args):
+                a = args[idx]
+                if not end_opts and a == "--":
+                    end_opts = True
+                elif not end_opts and a.startswith("--"):
+                    if a == "--in-place" or a.startswith("--in-place=") or a == "--file" or a.startswith("--file="):
+                        return "sed mutating/file option forbidden"
+                    if a in ("--quiet", "--silent"):
+                        has_quiet = True
+                    elif a == "--expression":
+                        idx += 1
+                        if idx >= len(args):
+                            return "sed missing expression"
+                        scripts.append(args[idx])
+                        explicit = True
+                    elif a.startswith("--expression="):
+                        scripts.append(a[len("--expression="):])
+                        explicit = True
+                elif not end_opts and a.startswith("-") and len(a) > 1:
+                    for k, f in enumerate(a[1:]):
+                        if f in ("i", "f"):
+                            return "sed mutating/file option forbidden"
+                        if f == "n":
+                            has_quiet = True
+                        if f == "e":
+                            rest = a[k + 2:]
+                            if rest:
+                                scripts.append(rest)
+                            else:
+                                idx += 1
+                                if idx >= len(args):
+                                    return "sed missing expression"
+                                scripts.append(args[idx])
+                            explicit = True
+                            break
+                elif not explicit:
+                    scripts.append(a)
+                    explicit = True
+                idx += 1
+            if not has_quiet:
+                return "sed requires -n/--quiet"
+            for sc in scripts:
+                problem = _sed_expression_problem(sc)
+                if problem is not None:
+                    return problem
+        elif prog == "awk":
+            progs = []
+            explicit = False
+            end_opts = False
+            idx = 0
+            while idx < len(args):
+                a = args[idx]
+                if not end_opts and a == "--":
+                    end_opts = True
+                elif not end_opts and a.startswith("--"):
+                    if a.startswith(("--file", "--include", "--load")):
+                        return "awk option forbidden: %s" % a
+                    if a == "--source":
+                        idx += 1
+                        if idx >= len(args):
+                            return "awk missing source"
+                        progs.append(args[idx])
+                        explicit = True
+                    elif a.startswith("--source="):
+                        progs.append(a[len("--source="):])
+                        explicit = True
+                    elif a in ("--field-separator", "--assign"):
+                        idx += 1
+                elif not end_opts and a.startswith("-") and len(a) > 1:
+                    if a[1] in ("f", "i", "l"):
+                        return "awk option forbidden: %s" % a
+                    if a == "-e":
+                        idx += 1
+                        if idx >= len(args):
+                            return "awk missing source"
+                        progs.append(args[idx])
+                        explicit = True
+                    elif a.startswith("-e"):
+                        progs.append(a[2:])
+                        explicit = True
+                    elif a in ("-F", "-v"):
+                        idx += 1
+                elif not explicit:
+                    progs.append(a)
+                    explicit = True
+                idx += 1
+            for pr in progs:
+                stripped = re.sub(r'"(?:\\.|[^"\\])*"', '""', pr)
+                if re.search(r"\bsystem\s*\(", stripped) or re.search(r"\bgetline\b", stripped) or re.search(r"(^|[^|])\|([^|]|$)", stripped) or ">>" in stripped or re.search(r"\bprintf?\b[^;{}]*>", stripped):
+                    return "awk system/getline/pipe/redirection forbidden"
+        elif prog == "find":
+            if any(re.match(r"^-(?:exec|execdir|ok|okdir|delete|fls|fprint|fprint0|fprintf)(?:$|=)", a, re.I) for a in args):
+                return "find mutating/exec option forbidden"
+        elif prog == "curl":
+            if args not in (["-V"], ["--version"]):
+                return "curl only allows -V/--version"
+        elif prog in ("nghttp", "h2load"):
+            if args != ["--version"]:
+                return "%s only allows --version" % prog
+        elif prog == "openssl":
+            if not args:
+                return "openssl requires subcommand"
+            if args[0] == "version":
+                if any(a not in _RO_OPENSSL_VER_FLAGS for a in args[1:]):
+                    return "openssl version flag not allowed"
+            elif args[0] == "x509":
+                if "-noout" not in args[1:] or any(a in _RO_OPENSSL_X509_FORBIDDEN for a in args[1:]):
+                    return "openssl x509 must be read-only (-noout)"
+            else:
+                return "openssl only allows version or x509 -noout"
+    return None
 _HEX64_RE = re.compile(r"^[a-f0-9]{64}$")
 _SRC_HEX64_RE = re.compile(r"^src:[a-f0-9]{64}$")
 _SERVICE_NAME_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
@@ -212,12 +656,18 @@ TOOL_SPECS: list[dict[str, Any]] = [
                     "rc is the process exit code and does not itself establish a case verdict.",
      "input_schema": _schema({"task_id": {"type": "string"}}, ["task_id"])},
     {"name": "probe_show", "scope": "jumphost:run", "read_only": True,
-     "description": "Run one read-only show/get command on a device and return its output. "
-                    "One line of at most 200 characters starting with show or get; arguments use "
-                    "letters, digits, spaces and _ . , : / @ % + = * \" ' - only (no pipes, "
-                    "';', '&', '$', backticks, redirection or control characters). "
-                    "truncated=true means the device prompt did not come back in time and the "
-                    "output may be incomplete. Needs your lease.",
+     "description": "Run one read-only command on a device or on a bed host and return its output. "
+                    "device_index selects the target (default 0). An index inside the framework conf's "
+                    "device list is an APV device: one line of at most 400 characters starting with "
+                    "show or get; arguments use letters, digits, spaces and _ . , : / @ % + = * \" ' - "
+                    "only (no pipes, ';', '&', '$', backticks, redirection or control characters). "
+                    "An index from 2 to 9 beyond the devices is a bed "
+                    "host (2 clientc, 3 clientd, 4 cliente, 5 routera, 6 routerb, 7 server213, "
+                    "8 server231, 9 server232): one read-only Linux line of at most 400 characters "
+                    "from a fixed list of reading programs (cat, grep, ls, ss, ip addr show, ...), "
+                    "joined only by pipes, ';' and '&&'; no redirection except 2>&1, no substitution, "
+                    "no writing options. truncated=true means the output may be incomplete. "
+                    "Needs your lease.",
      "input_schema": _schema({**LEASE_PROPS,
                               "command": {"type": "string"},
                               "device_index": {"type": "integer", "minimum": 0}},
@@ -978,20 +1428,47 @@ class Gateway:
     # ── 只读探测 ──────────────────────────────────────────
     def probe_show(self, caller: Caller, args: dict[str, Any]) -> dict[str, Any]:
         command = str(args.get("command") or "")
-        if (_CONTROL_RE.search(command) or len(command.strip()) > _PROBE_MAX
-                or not _PROBE_RE.match(command.strip())
-                or command.count('"') % 2 or command.count("'") % 2):
-            raise ToolError("probe_show takes one read-only line starting with show/get "
-                            f"(at most {_PROBE_MAX} characters; arguments limited to letters, "
-                            "digits, spaces and _ . , : / @ % + = * \" ' -)")
+        stripped = command.strip()
+        try:
+            index = int(args.get("device_index") or 0)
+        except (TypeError, ValueError):
+            raise ToolError("device_index must be a non-negative integer") from None
+        if index < 0:
+            raise ToolError("device_index must be a non-negative integer")
+        # The conf decides what an index means: its devices keep their indexes, and the bed hosts are the fixed
+        # indexes beyond them. A device is never shadowed by a host, and a host line never reaches a device.
+        device_count = len(framework.device_ips(framework.read_conf(self.cfg)))
+        host = None
+        if index >= device_count:
+            host = framework.HOST_PROBE_MAP.get(index)
+            if host is None:
+                hosts = sorted(i for i in framework.HOST_PROBE_MAP if i >= device_count)
+                allowed = ([f"0-{device_count - 1} (devices)"] if device_count else []) + \
+                          ([f"{hosts[0]}-{hosts[-1]} (bed hosts)"] if hosts else [])
+                raise ToolError(f"device_index {index} is not a target of this bed; allowed: {' or '.join(allowed)}")
+        if host is None:
+            if (_CONTROL_RE.search(command) or len(stripped) > _PROBE_MAX
+                    or not _PROBE_RE.match(stripped)
+                    or command.count('"') % 2 or command.count("'") % 2):
+                raise ToolError("probe_show takes one read-only line starting with show/get "
+                                f"(at most {_PROBE_MAX} characters; arguments limited to letters, "
+                                "digits, spaces and _ . , : / @ % + = * \" ' -)")
+        else:
+            if _CONTROL_RE.search(command) or not stripped or len(stripped) > _PROBE_MAX:
+                raise ToolError(f"probe_show takes one non-empty read-only line (at most {_PROBE_MAX} characters)")
+            problem = _readonly_linux_problem(stripped)
+            if problem is not None:
+                raise ToolError(f"probe_show read-only Linux check refused command: {problem}")
         self._lease(caller, args)
-        index = int(args.get("device_index") or 0)
         self._set_stage('bed_busy')
         with self.state.bed_lock() as locked:
             if not locked:
                 raise ToolError("bed busy: a run is in progress")
             self._set_stage('probe')
-            result = self._device_probe(command.strip(), index)
+            # A bed host is read with the framework's own host credentials, not a device login, so a refused
+            # device login does not block it.
+            result = (self._device_probe(stripped, index) if host is None
+                      else framework.host_probe(self.cfg, stripped, index))
         self._set_stage("probe")
         self._progress.reached = bool(result.get("reached_device"))
         if "error" in result:

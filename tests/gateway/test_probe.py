@@ -171,7 +171,7 @@ def test_missing_prompt_is_reported_as_truncated(monkeypatch):
     "conf t", "show version; reboot", "show version\nreboot", "show\x1bversion", "",
     "show version | include slb", "show running-config > /tmp/x", "show `reboot`",
     "show $(reboot)", "show version && reboot", "show version & reboot", "shows version",
-    "show a\\b", 'show slb real "r1', "show <x>", "show " + "x" * 200])
+    "show a\\b", 'show slb real "r1', "show <x>", "show " + "x" * 400])
 def test_probe_show_refuses_anything_but_one_plain_show_or_get_line(fake_env, command):
     gw = fake_env["gateway"]
     out = gw.call(ALICE, "probe_show", {**_lease(gw), "command": command})
