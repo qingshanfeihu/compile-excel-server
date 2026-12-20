@@ -16,8 +16,8 @@ from gateway.tools import _readonly_linux_problem
 
 from test_gateway import ALICE, BOB, _lease
 
-# What the Hub's authoring checks accept and refuse before they send a host line. The gateway is the last gate,
-# so a line that can write, execute or redirect must be refused here whoever sends it.
+# The lines the read-only check of a bed host accepts and refuses. The gateway is the last gate, so a line that can
+# write, execute, redirect or act on the host must be refused here whoever sends it.
 ALLOWED = [
     'uname -sr; which curl nghttp h2load openssl tcpdump; ss -tlnp',
     'uname -sr',
@@ -30,9 +30,13 @@ ALLOWED = [
     'date -u +%s',
     'free -m',
     'df -h',
+    'df -h --total',
+    'df --si',
     'du -sh /tmp',
     'ps aux',
     'ss -tlnp',
+    'ss -s',
+    'ss --summary',
     'netstat -tulpn',
     'arp -n',
     'which curl nghttp h2load openssl tcpdump',
@@ -42,6 +46,8 @@ ALLOWED = [
     'ls -la /tmp',
     'stat /etc/hosts',
     'file /bin/sh',
+    'file -bi /bin/sh',
+    'file -m /usr/share/misc/magic /bin/sh',
     "grep -E '80|443' /etc/services",
     'egrep -i http /etc/services',
     'fgrep localhost /etc/hosts',
@@ -167,6 +173,17 @@ FORBIDDEN = [
     "sed -n -e '1R /etc/passwd' /etc/hosts",
     "sed -n -e 'p;1w /tmp/x' /etc/hosts",
     "sed --quiet --expression='2W /tmp/x' /etc/hosts",
+    'ss -K',
+    'ss -K dst 192.0.2.1',
+    'ss --kill',
+    'ss --ki',
+    'ss -tlnpK',
+    'file -C -m /tmp/x',
+    'file --compile -m /tmp/x',
+    'file --co -m /tmp/x',
+    'df --sync',
+    'df --sy',
+    'uname -a \\\\',
 ]
 
 
@@ -175,7 +192,7 @@ def test_the_lines_that_only_read_are_accepted():
         assert _readonly_linux_problem(line) is None, line
 
 
-def test_a_line_that_can_write_execute_or_redirect_is_refused():
+def test_a_line_that_can_write_execute_redirect_or_act_is_refused():
     for line in FORBIDDEN:
         assert _readonly_linux_problem(line) is not None, line
 

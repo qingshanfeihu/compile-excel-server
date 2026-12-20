@@ -41,7 +41,8 @@ _PROBE_RE = re.compile(r"^(?:show|get)(?: +[A-Za-z0-9_.,:/@%+=*\"'-]+)* *$", re.
 _PROBE_MAX = 400
 
 # probe_show on a bed host (device_index 2-9 beyond the devices): one Linux line made only of the programs and
-# options below, so that what reaches a bed host can only read. The Hub checks the same lines before it sends them.
+# options below, so that what reaches a bed host can only read. The Hub checks such lines with a list of its own
+# before it sends them; this one is the last gate and does not rely on it.
 _RO_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _RO_SIMPLE = frozenset((
     "cat", "head", "tail", "grep", "egrep", "fgrep", "wc", "ls", "stat",
@@ -52,6 +53,10 @@ _RO_SPECIAL = frozenset((
     "date", "hostname", "ip", "ifconfig", "arp", "awk", "sort", "uniq",
     "sed", "find", "curl", "nghttp", "h2load", "openssl",
 ))
+# Options of the otherwise plain reading programs that act on the host: ss -K/--kill destroys sockets, file
+# -C/--compile writes a compiled magic file, df --sync flushes the file systems. A GNU long option may be cut to
+# any prefix that is still unique, so every prefix of these long options is refused with it.
+_RO_ACTING_OPTIONS = {"ss": ("K", "kill"), "file": ("C", "compile"), "df": ("", "sync")}
 _RO_IP_FLAGS = frozenset((
     "-4", "-6", "-o", "-oneline", "-s", "-stat", "-stats", "-br", "-brief",
     "-d", "-details", "-j", "-json", "-r", "-resolve", "-c", "-color",
@@ -150,6 +155,21 @@ def _sed_expression_problem(expr):
     return None
 
 
+def _acting_option(prog, args):
+    """The first argument of prog that acts on the host instead of reading it, or None."""
+    short, long_name = _RO_ACTING_OPTIONS.get(prog, ("", ""))
+    for arg in args:
+        if arg == "--":
+            break
+        if arg.startswith("--"):
+            name = arg[2:].split("=", 1)[0]
+            if name and long_name.startswith(name):
+                return arg
+        elif arg.startswith("-") and short and short in arg[1:]:
+            return arg
+    return None
+
+
 def _readonly_linux_problem(cmd):
     if not isinstance(cmd, str):
         return "command must be a string"
@@ -158,6 +178,9 @@ def _readonly_linux_problem(cmd):
         return "command is empty"
     if _RO_CONTROL_RE.search(text):
         return "control characters or newlines are forbidden"
+    # A backslash that ends the line is refused whether it escapes a character or another backslash.
+    if text.endswith("\\"):
+        return "trailing backslash"
     segments = []
     current = []
     word = []
@@ -190,8 +213,6 @@ def _readonly_linux_problem(cmd):
             while i < n:
                 c = text[i]
                 if c == "\\":
-                    if i + 1 >= n:
-                        return "trailing backslash"
                     word.append(text[i + 1])
                     i += 2
                     continue
@@ -208,8 +229,6 @@ def _readonly_linux_problem(cmd):
             expect_cmd = False
             continue
         if ch == "\\":
-            if i + 1 >= n:
-                return "trailing backslash"
             has_word = True
             word.append(text[i + 1])
             i += 2
@@ -289,6 +308,9 @@ def _readonly_linux_problem(cmd):
         if not prog or "=" in prog or "/" in prog:
             return "command must be a bare whitelisted program name: %r" % prog
         if prog in _RO_SIMPLE:
+            acting = _acting_option(prog, args)
+            if acting is not None:
+                return "%s option acts on the host instead of reading it: %s" % (prog, acting)
             continue
         if prog not in _RO_SPECIAL:
             return "program not in read-only allowlist: %s" % prog
@@ -668,7 +690,7 @@ TOOL_SPECS: list[dict[str, Any]] = [
                     "8 server231, 9 server232): one read-only Linux line of at most 400 characters "
                     "from a fixed list of reading programs (cat, grep, ls, ss, ip addr show, ...), "
                     "joined only by pipes, ';' and '&&'; no redirection except 2>&1, no substitution, "
-                    "no writing options. truncated=true means the output may be incomplete. "
+                    "no options that write or act on the host. truncated=true means the output may be incomplete. "
                     "Needs your lease.",
      "input_schema": _schema({**LEASE_PROPS,
                               "command": {"type": "string"},
