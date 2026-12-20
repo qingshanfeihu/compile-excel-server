@@ -90,6 +90,20 @@ def test_publish_paths_have_explicit_limits(env, monkeypatch):
     assert ok.status_code == 201
 
 
+def test_a_manifest_above_the_old_16_mib_limit_is_read(env):
+    """The upload limits are at least 128 MiB (rule of 2026-12-14). A manifest of 17 MiB is past the old limit of
+    16 MiB: it is read whole and refused for its content (no entries), not for its size."""
+    server, client, _ = env
+    headers = {**_publisher(server, client), "Content-Type": "application/json"}
+    manifest = json.dumps({"build": "B1", "entries": [], "pad": "x" * (17 << 20)}).encode()
+    res = client.post("/v1/bundles", content=manifest, headers=headers)
+    assert res.status_code == 422, res.text
+    # A manifest that declares the 128 MiB itself is not refused before it is read either.
+    declared = client.post("/v1/bundles", content=b'{"build": "B1", "entries": []}',
+                           headers={**headers, "Content-Length": str(128 << 20)})
+    assert declared.status_code == 422, declared.text
+
+
 def test_one_source_cannot_exhaust_pending_logins(env, monkeypatch):
     server, client, _ = env
     monkeypatch.setattr(server, "MAX_PENDING_FLOWS_PER_IP", 3, raising=False)

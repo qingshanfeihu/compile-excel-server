@@ -8,7 +8,7 @@
   `ces users add` / `ces clients add` 创建，库里只存哈希；
 - 认证后端可插拔（auth_backends.py）。内置 private-mock：用户名 + 管理员发放的访问码。
 
-未认证可达的入口都有上限：请求体（表单 8 KiB、清单 16 MiB、blob $CES_MAX_BLOB_BYTES，超了 413）、
+未认证可达的入口都有上限：请求体（表单 8 KiB、清单 128 MiB、blob $CES_MAX_BLOB_BYTES，超了 413）、
 待处理设备码（全局 1000、单个来源地址 $CES_MAX_PENDING_FLOWS_PER_IP）、访问码/secret 校验
 在有上限的线程池里做，不占事件循环。
 
@@ -103,7 +103,9 @@ MAX_PENDING_FLOWS = 1000
 MAX_PENDING_FLOWS_PER_IP = int(os.environ.get("CES_MAX_PENDING_FLOWS_PER_IP", "20"))
 DEFAULT_REQUEST_SCOPE = "artifacts:read docs:query"
 MAX_BLOB_BYTES = int(os.environ.get("CES_MAX_BLOB_BYTES", str(2 << 30)))
-MAX_MANIFEST_BYTES = 16 << 20
+# The manifest of POST /v1/bundles is read whole before it is parsed. 128 MiB is the owner's floor for size limits
+# (rule of 2026-12-14: at least 128 MB); it was 16 MiB.
+MAX_MANIFEST_BYTES = 128 << 20
 MAX_FORM_BYTES = 8 << 10
 # 访问码 / client secret 校验（旧格式哈希要算 20 万轮）同时最多占几个线程
 HASH_WORKERS = 4

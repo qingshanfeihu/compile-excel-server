@@ -54,7 +54,7 @@
 | 限制 | 上限 |
 |---|---|
 | 表单请求体 | 8 KiB |
-| `POST /v1/bundles` 清单 | 16 MiB |
+| `POST /v1/bundles` 清单 | 128 MiB |
 | 单个上传文件 | `CES_MAX_BLOB_BYTES`（默认 2 GiB）；声明的长度超限直接拒，不声明的边读边数 |
 | 待处理的设备码 | 全局 1000 个，同一来源地址 `CES_MAX_PENDING_FLOWS_PER_IP` 个（默认 20） |
 
