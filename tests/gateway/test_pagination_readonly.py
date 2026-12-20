@@ -1,5 +1,6 @@
 """Synthetic terminal protocol checks; no SSH client or real device is used."""
 import re
+import time
 import pytest
 from gateway.agent import jumphost_agent as agent
 
@@ -435,28 +436,35 @@ def test_a_rejected_no_page_and_a_syntax_error_in_the_command_keep_the_note(monk
     assert reply['syntax_error'] is True and 'paging not switched off' in reply['note']
 
 
-def test_read_until_prompt_32mib_multi_chunk_completes_under_one_second(monkeypatch):
-    import time as stdlib_time
+def test_read_until_prompt_cost_grows_in_proportion_to_the_output(monkeypatch):
+    # A quadratic scan of the received text is caught by how the cost grows between two sizes, not by an absolute
+    # time that measures the machine as much as the code: with eight times the output a linear read costs about
+    # eight times as much and a quadratic one about sixty-four times. Thread CPU time, the smallest of three
+    # interleaved runs, and a bound of twice the size factor.
     chunk = (b'0123456789abcdef' * 3 + b'0123456789abcd\r\n') * 1024  # 64 B * 1024 = 65536 B
     assert len(chunk) == 65536
-    chunks = [chunk] * 512 + [b'SYNTH#']  # 32 MiB + final prompt
-    expected = chunk.decode('ascii') * 512 + 'SYNTH#'
-    channel = Channel(chunks)
     clock = Clock()
-    perf_counter = stdlib_time.perf_counter
     monkeypatch.setattr(agent.time, 'monotonic', clock.tick)
     monkeypatch.setattr(agent.time, 'sleep', clock.sleep)
-    start = perf_counter()
-    out, complete = agent.read_until_prompt(
-        channel,
-        re.compile(r'(?:^|[\r\n])SYNTH#[ \t]*$'),
-        5,
-        quiet=0.05,
-    )
-    elapsed = perf_counter() - start
-    assert complete is True
-    assert out == expected
-    assert elapsed < 1.0, f'32 MiB read_until_prompt took {elapsed:.3f}s'
+    prompt = re.compile(r'(?:^|[\r\n])SYNTH#[ \t]*$')
+
+    def cpu_seconds(chunk_count):
+        channel = Channel([chunk] * chunk_count + [b'SYNTH#'])
+        started = time.thread_time()
+        out, complete = agent.read_until_prompt(channel, prompt, 5, quiet=0.05)
+        used = time.thread_time() - started
+        assert complete is True and out == chunk.decode('ascii') * chunk_count + 'SYNTH#'
+        return used
+
+    small, factor = 64, 8  # 4 MiB and 32 MiB
+    cpu_seconds(small), cpu_seconds(small * factor)  # warm-up pair
+    smallest = largest = None
+    for _ in range(3):
+        a, b = cpu_seconds(small), cpu_seconds(small * factor)
+        smallest = a if smallest is None else min(smallest, a)
+        largest = b if largest is None else min(largest, b)
+    if largest >= 0.025:  # below this the cost is within timer noise and the ratio says nothing
+        assert largest / smallest <= 2 * factor, f'{largest / smallest:.1f}x the cost for {factor}x the output'
 
 
 def test_pager_erase_compatibility_across_tail_boundaries(monkeypatch):
