@@ -7,7 +7,8 @@ After=network.target
 [Service]
 User=test
 ExecStart=/home/test/.local/share/cexg/current/cexg/cexg serve --config /home/test/.config/cexg/gateway.toml
-Restart=on-failure
+# 网关因任何原因退出（包括被 kill 结束）都会在 3 秒后重新启动；要让它停着，用 systemctl stop cexg。
+Restart=always
 RestartSec=3
 # 上机的 runner（bash → timeout → pytest）是网关起的子进程，与网关同在一个 cgroup；默认的
 # KillMode=control-group 会在网关重启/升级时连带杀掉正在跑的用例。只停网关本身，runner 跑完照常

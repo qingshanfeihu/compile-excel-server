@@ -94,6 +94,8 @@ sudo systemctl daemon-reload && sudo systemctl enable --now cexg
 
 服务单元必须保留 `KillMode=process`（样例里已经写了），否则重启网关会连带杀掉正在跑的用例。
 
+样例里的 `Restart=always` 让网关在任何一种退出之后都在 3 秒后重新启动，被 `kill` 结束也一样，所以 `kill` 网关进程就是重启。要让网关停着，用 `sudo systemctl stop cexg`；这样的停止不会被重新启动。
+
 ## 已登记的服务
 
 ### 0.6.8 受管测试服务
