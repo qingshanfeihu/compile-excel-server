@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from .auth import ACTOR_HEADER, ActorError, AuthError
-from .tools import TOOL_SPECS, Caller, Gateway
+from .tools import TOOL_SPECS, Caller, Gateway, ToolError
 
 PROTOCOL_VERSION = "2025-06-18"
 SERVER_INFO = {"name": "compile-excel-gateway", "version": "0.6.8"}
@@ -49,9 +49,15 @@ def handle_rpc(gateway: Gateway, caller: Caller, message: Any) -> dict[str, Any]
         return _rpc_result(msg_id, {})
     if method == "tools/list":
         visible = [s for s in TOOL_SPECS if s["scope"] in caller.scopes]
-        return _rpc_result(msg_id, {"tools": [
+        listing: dict[str, Any] = {"tools": [
             {"name": s["name"], "description": s["description"], "inputSchema": s["input_schema"],
-             "annotations": {"readOnlyHint": s["read_only"]}} for s in visible]})
+             "annotations": {"readOnlyHint": s["read_only"]}} for s in visible]}
+        # Name the rules file the gateway checks with; when it cannot be read the list is served without it.
+        try:
+            listing["_meta"] = {"rules_identity": gateway.rules_identity()}
+        except (ToolError, OSError):
+            pass
+        return _rpc_result(msg_id, listing)
     if method == "tools/call":
         if not isinstance(params, dict) or not isinstance(params.get("name"), str):
             return _rpc_error(msg_id, -32602, "tools/call needs a tool name")

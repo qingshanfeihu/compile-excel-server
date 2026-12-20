@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import signal
@@ -21,10 +22,10 @@ import pytest
 
 from conftest import BUILD, CRED_LITERAL, GRAMMAR, make_workbook
 
-from gateway import framework, gates
+from gateway import framework, gates, service
 from gateway.config import ConfigError, load
 from gateway.state import LeaseError, StateStore
-from gateway.tools import Caller
+from gateway.tools import Caller, ToolError
 
 ALICE = Caller("alice", frozenset({"jumphost:run"}))
 BOB = Caller("bob", frozenset({"jumphost:run"}))
@@ -365,6 +366,7 @@ def test_http_mcp_auth_and_scoped_tool_list(fake_env):
         status, listed = post({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, "run-token")
         names = {t["name"] for t in listed["result"]["tools"]}
         assert status == 200 and "init_device" not in names and "case_submit" in names
+        assert listed["result"]["_meta"]["rules_identity"] == gw.rules_identity()
         _, admin = post({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, "admin-token")
         assert "init_device" in {t["name"] for t in admin["result"]["tools"]}
         _, called = post({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
@@ -485,6 +487,72 @@ def test_env_prepare_reports_conf_device_ips_in_conf_order(fake_env, monkeypatch
     out = gw.call(ALICE, "env_prepare", lease)
     assert out["conf"]["device_ips"] == ["127.0.0.1", "127.0.0.2"]
     assert out["conf"]["device_names"] == ["APV0", "APV1"]
+
+
+def _env_prepare_with_a_bed(fake_env, monkeypatch):
+    gw = fake_env["gateway"]
+    lease = _lease(gw)
+    monkeypatch.setattr(framework, "device_reachable", lambda ip, **_: True)
+    monkeypatch.setattr(framework, "probe", lambda cfg, cmd, build, idx: {
+        "output": f"Software Version : {BUILD}\n"})
+    return gw, lease
+
+
+def _tools_list(gw):
+    return service.handle_rpc(gw, ALICE, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]
+
+
+def test_rules_identity_names_the_rules_file_in_env_prepare_and_tools_list(fake_env, monkeypatch):
+    gw, lease = _env_prepare_with_a_bed(fake_env, monkeypatch)
+    sha0 = hashlib.sha256(gw.cfg.grammar_file.read_bytes()).hexdigest()
+    assert gw.rules_identity() == {"sha256": sha0}
+    out = gw.call(ALICE, "env_prepare", lease)
+    check = next(c for c in out["checks"] if c["check"] == "destructive_rules")
+    assert out["rules_identity"] == {"sha256": sha0} and check["ok"] and sha0 in check["detail"]
+    assert _tools_list(gw)["_meta"] == {"rules_identity": {"sha256": sha0}}
+
+    # A rules file that declares id, schema and version carries them, and a changed file is read again.
+    gw.cfg.grammar_file.write_text(
+        json.dumps({**GRAMMAR, "id": "rules-1", "schema": "domain-grammar@1", "version": "2.0"}), encoding="utf-8")
+    sha1 = hashlib.sha256(gw.cfg.grammar_file.read_bytes()).hexdigest()
+    expected = {"sha256": sha1, "id": "rules-1", "schema": "domain-grammar@1", "version": "2.0"}
+    assert gw.rules_identity() == expected
+    out = gw.call(ALICE, "env_prepare", lease)
+    detail = next(c for c in out["checks"] if c["check"] == "destructive_rules")["detail"]
+    assert out["rules_identity"] == expected and all(v in detail for v in (sha1, "rules-1", "domain-grammar@1", "2.0"))
+    assert _tools_list(gw)["_meta"]["rules_identity"] == expected
+
+
+def test_rules_identity_follows_a_file_replaced_with_the_same_size_and_times(fake_env):
+    gw, path = fake_env["gateway"], fake_env["gateway"].cfg.grammar_file
+    before = gw.rules_identity()
+    old = path.stat()
+    replacement = path.with_name("domain_grammar.new")
+    replacement.write_bytes(path.read_bytes().replace(b"show", b"SHOW", 1))
+    assert replacement.stat().st_size == old.st_size
+    os.utime(replacement, ns=(old.st_atime_ns, old.st_mtime_ns))
+    os.replace(replacement, path)
+    assert path.stat().st_size == old.st_size and path.stat().st_mtime_ns == old.st_mtime_ns
+    assert gw.rules_identity() == {"sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    assert gw.rules_identity() != before
+
+
+def test_rules_identity_is_absent_when_the_rules_file_cannot_be_read(fake_env, monkeypatch):
+    gw, lease = _env_prepare_with_a_bed(fake_env, monkeypatch)
+    # A JSON object without rules is still the file the gateway reads: its identity is shown, the check fails.
+    gw.cfg.grammar_file.write_text("{}", encoding="utf-8")
+    out = gw.call(ALICE, "env_prepare", lease)
+    assert out["ready"] is False and out["rules_identity"] == {"sha256": hashlib.sha256(b"{}").hexdigest()}
+    assert next(c for c in out["checks"] if c["check"] == "destructive_rules")["ok"] is False
+    # No file, no JSON, no object: no identity anywhere, and tools/list is served as before.
+    for bad in ("not-json", "[]", None):
+        gw.cfg.grammar_file.unlink() if bad is None else gw.cfg.grammar_file.write_text(bad, encoding="utf-8")
+        with pytest.raises(ToolError):
+            gw.rules_identity()
+        out = gw.call(ALICE, "env_prepare", lease)
+        assert out["ready"] is False and "rules_identity" not in out
+        listed = _tools_list(gw)
+        assert "_meta" not in listed and "case_submit" in {t["name"] for t in listed["tools"]}
 
 
 def test_env_prepare_omits_conf_when_it_cannot_be_read(fake_env):

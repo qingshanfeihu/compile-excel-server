@@ -583,6 +583,8 @@ TOOL_SPECS: list[dict[str, Any]] = [
                     "Check the bed before running cases: framework files present, framework conf "
                     "readable, devices reachable, the device's own build matches the gateway's "
                     "bundle build, destructive-command rules and credential literals available. "
+                    "rules_identity is the sha256 of the rules file the gateway checks workbooks with, plus the id, "
+                    "schema and version that file declares; it is absent when the file cannot be read. "
                     "device_count is how many devices the framework conf lists (APV_0 .. "
                     "APV_<device_count-1>); a case can only use those. conf.device_ips gives "
                     "their management IPs in conf order (conf.device_names their names when the "
@@ -713,7 +715,7 @@ class Gateway:
         self.auth = auth or StaticSecretAuth.from_config(cfg)
         self._progress = threading.local()
         self._grammar_lock = threading.Lock()
-        self._grammar: tuple[tuple[int, int], dict[str, Any]] | None = None
+        self._grammar: tuple[tuple[int, int, int, int], dict[str, Any], dict[str, Any]] | None = None
         self._literals: tuple[float, frozenset[str]] | None = None
         # The build env_prepare saw the devices report, by lease: the runner's --build (its result table) follows it.
         self._observed_builds: dict[str, str] = {}
@@ -960,9 +962,9 @@ class Gateway:
         configured build (a client that never ran env_prepare, or a gateway restarted in between)."""
         return self._observed_builds.get(lease["lease_id"], self.cfg.build)
 
-    def grammar(self) -> dict[str, Any]:
-        """自毁规则等文法：跳板机本地文件（hub.grammar_file），由运维随 hub 的规则资产更新，按 mtime 重读。
-        文件不在或不是 JSON 就拒绝上机，不猜。"""
+    def _load_grammar(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Read hub.grammar_file (again when the file changed) and its identity: the sha256 of the bytes read and
+        the id, schema and version the file declares. A missing, unreadable or non-JSON file is refused, not guessed."""
         path = self.cfg.grammar_file
         with self._grammar_lock:
             try:
@@ -970,16 +972,38 @@ class Gateway:
             except OSError:
                 raise ToolError(f"rules file missing on the jumphost: {path} (publish the hub's "
                                 "rule asset there before submitting)") from None
-            key = (info.st_mtime_ns, info.st_size)
+            # The identity is the hash of the content, so a replaced file must not be answered from the cache: a copy
+            # of the same size with its times preserved keeps mtime and size, and changes inode and ctime.
+            key = (info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size)
             if self._grammar is None or self._grammar[0] != key:
                 try:
-                    data = json.loads(path.read_text(encoding="utf-8"))
-                except ValueError as exc:
+                    raw = path.read_bytes()
+                except OSError:
+                    raise ToolError(f"rules file unreadable on the jumphost: {path}") from None
+                try:
+                    data = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError) as exc:
                     raise ToolError(f"rules file is not valid JSON: {path} ({exc})") from None
                 if not isinstance(data, dict):
                     raise ToolError(f"rules file must be a JSON object: {path}")
-                self._grammar = (key, data)
-            return self._grammar[1]
+                identity = {
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                    **{k: data[k] for k in ("id", "schema", "version")
+                       if isinstance(data.get(k), (str, int, float)) and not isinstance(data.get(k), bool)
+                       and data.get(k) != ""},
+                }
+                self._grammar = (key, data, identity)
+            return self._grammar[1], dict(self._grammar[2])
+
+    def grammar(self) -> dict[str, Any]:
+        """自毁规则等文法：跳板机本地文件（hub.grammar_file），由运维随 hub 的规则资产更新，文件变了就重读。
+        文件不在或不是 JSON 就拒绝上机，不猜。"""
+        return self._load_grammar()[0]
+
+    def rules_identity(self) -> dict[str, Any]:
+        """The identity of the rules file the gateway checks with: sha256 of its bytes, plus the id, schema and
+        version it declares. Refused like grammar() when the file cannot be read."""
+        return self._load_grammar()[1]
 
     def credential_literals(self) -> frozenset[str]:
         """框架 lib/ 与 smoke_test/ 源码里的凭据字面量（与 InfoTest 镜像同一范围）。
@@ -1146,10 +1170,13 @@ class Gateway:
         for index, ip in enumerate(ips):
             add(f"device_{index}_reachable", framework.device_reachable(ip), f"tcp/22 on device {index}")
         grammar: dict[str, Any] = {}
+        rules_id: dict[str, Any] | None = None
         try:
-            grammar = self.grammar()
+            # One read gives the rules and the identity of those same bytes.
+            grammar, rules_id = self._load_grammar()
             gates.load_patterns(grammar)
-            add("destructive_rules", True, "from the server bundle")
+            declared = ", ".join(f"{k}={rules_id[k]}" for k in ("sha256", "id", "schema", "version") if k in rules_id)
+            add("destructive_rules", True, f"from the server bundle ({declared})")
         except Exception as exc:  # noqa: BLE001
             add("destructive_rules", False, str(exc))
         try:
@@ -1211,6 +1238,9 @@ class Gateway:
         # conf 读不到就没有 conf 字段：空数组会冒充“读到了、零台设备”
         if conf is not None:
             out["conf"] = conf
+        # Likewise no rules_identity when the rules file cannot be read: absent is not an empty identity.
+        if rules_id is not None:
+            out["rules_identity"] = rules_id
         if cfg.recovery:
             # A partial installation can never qualify a bed for normal work. Check the
             # separately pinned request and every observed position, including unchanged ones.
