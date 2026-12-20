@@ -32,7 +32,8 @@ from .vendor.cex_core.scan_destructive import (
     scan_lines,
 )
 
-MAX_XLSX_BYTES = 32 * 1024 * 1024
+# A size limit is at least 128 MiB (the owner's rule of 2026-12-14). The row and column limits are counts.
+MAX_XLSX_BYTES = 128 * 1024 * 1024
 MAX_ROWS = 20000
 MAX_COLUMNS = 64
 SENTINEL_AUTOID = "999999999999999"
@@ -60,6 +61,7 @@ class FrozenCase:
     # 用到的被测设备对象（E 列 APV_k / Segk_tmp）→ 第一次出现的单元格；框架按 conf
     # [comm] ssh_ips 的第 k 个地址连它，conf 里没有第 k 台就整卷跑不起来
     devices: tuple[tuple[str, str], ...] = ()
+    managed_execution: dict[str, Any] | None = None
 
 
 # 框架 lib/test_xlsx.py 的设备表：APV_0/1/2 走 apv_xlsx(…, k)，Seg0/1/2_tmp 走 conftest 里
@@ -180,6 +182,10 @@ def _cached_values(data: bytes, where: list[tuple[str, str]]) -> list[tuple[str,
         wb.close()
 
 
+# Installed by the cell component only after its own source and interface checks.
+verify_execution_requirements = None
+
+
 def freeze(data: bytes) -> FrozenCase:
     if not isinstance(data, (bytes, bytearray)) or not data:
         raise GateError(["workbook is empty"])
@@ -214,7 +220,12 @@ def freeze(data: bytes) -> FrozenCase:
                 raise GateError([f"sheet {ws.title!r} exceeds {MAX_ROWS} rows or "
                                  f"{MAX_COLUMNS} columns"])
         try:
-            ws, _ = resolve_execution_sheet(wb, allow_legacy=False)
+            managed = None
+            ws, layout = resolve_execution_sheet(wb, allow_legacy=False)
+            if ws["B1"].value == "ist.excel.runtime@2" or "执行要求" in wb.sheetnames or ws["H1"].value:
+                if not callable(verify_execution_requirements):
+                    raise GateError(["this executor has not certified the workbook's run protocol"])
+                managed = verify_execution_requirements(wb, ws, layout.header_row)
         except Exception as exc:  # noqa: BLE001
             raise GateError([f"execution sheet does not satisfy the Excel contract: {exc}"]) \
                 from None
@@ -242,7 +253,17 @@ def freeze(data: bytes) -> FrozenCase:
         autoids: list[str] = []
         commands: list[tuple[str, str]] = []
         devices: dict[str, str] = {}
+        # Certified preparation calls are scanned just like physical execution rows.
+        if managed is not None:
+            for index, (device, method, args, keywords) in enumerate(managed.get('initialization', ())):
+                where = f"执行要求!I{index + 2}"
+                if device_index(device) is not None:
+                    devices.setdefault(device,where)
+                for arg in (*args, *keywords.values()):
+                    cells.append((where,str(arg)))
+                    commands.extend((where,line) for line in str(arg).splitlines() if line.strip())
         # 不在 999999999999999 处停：框架一直跑到文件末尾，它后面的行照样执行
+        managed_rows = {step["row"] for group in (managed or {}).get("requirements",{}).values() for step in group}
         for row_no, row in enumerate(ws.iter_rows(values_only=True), start=1):
             first = str(row[0]).strip() if row and row[0] is not None else ""
             if _AUTOID_RE.match(first) and first != SENTINEL_AUTOID and first not in autoids:
@@ -252,7 +273,7 @@ def freeze(data: bytes) -> FrozenCase:
                 devices.setdefault(device, f"{ws.title}!E{row_no}")
             method = str(row[5] or "").strip() if len(row) > 5 else ""
             raw = row[6] if len(row) > 6 else None
-            if not device.startswith("APV") or raw is None or not str(raw).strip():
+            if (row_no not in managed_rows and not device.startswith("APV") and device_index(device) is None) or raw is None or not str(raw).strip():
                 continue
             where, text = f"{ws.title}!G{row_no}", str(raw)
             arguments = framework_arguments(text, method)
@@ -271,7 +292,7 @@ def freeze(data: bytes) -> FrozenCase:
         raise GateError(["execution sheet has no case autoids"])
     return FrozenCase(data=data, sha256=hashlib.sha256(data).hexdigest(), size=len(data),
                       autoids=tuple(autoids), command_lines=tuple(commands), cells=tuple(cells),
-                      devices=tuple(devices.items()))
+                      devices=tuple(devices.items()), managed_execution=managed)
 
 
 def check(frozen: FrozenCase, *, grammar: dict[str, Any] | Path | None,

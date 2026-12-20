@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import copy
 import json
 import hashlib
 import fcntl
@@ -22,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import console, framework, gates
+from .requirements import read_service, valid_upstream_target
 from .audit_chain import AuditChain
 from .auth import Caller, StaticSecretAuth  # noqa: F401 — Caller 在这里再导出，service 与测试从这里取
 from .config import GatewayConfig
@@ -36,10 +38,521 @@ _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 # probe_show：只许 show/get 开头的一行，参数只用这些字符——没有 | ; & ` $ < > \ 换行
 # 这类能接第二条命令、重定向写文件或在设备 shell 里展开的字符
 _PROBE_RE = re.compile(r"^(?:show|get)(?: +[A-Za-z0-9_.,:/@%+=*\"'-]+)* *$", re.IGNORECASE)
-_PROBE_MAX = 200
+
+# probe_show on a bed host (device_index 2-9 beyond the devices): one Linux line made only of the programs and
+# options below, so that what reaches a bed host can only read. The Hub checks such lines with a list of its own
+# before it sends them; this one is the last gate and does not rely on it.
+_RO_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_RO_SIMPLE = frozenset((
+    "cat", "head", "tail", "grep", "egrep", "fgrep", "wc", "ls", "stat",
+    "file", "du", "df", "free", "ps", "uptime", "uname", "id", "whoami",
+    "which", "ss", "netstat", "cut", "tr",
+))
+_RO_SPECIAL = frozenset((
+    "date", "hostname", "ip", "ifconfig", "arp", "awk", "sort", "uniq",
+    "sed", "find", "curl", "nghttp", "h2load", "openssl",
+))
+# Options of the otherwise plain reading programs that act on the host: ss -K/--kill destroys sockets, file
+# -C/--compile writes a compiled magic file, df --sync flushes the file systems. A GNU long option may be cut to
+# any prefix that is still unique, so every prefix of these long options is refused with it.
+_RO_ACTING_OPTIONS = {"ss": ("K", "kill"), "file": ("C", "compile"), "df": ("", "sync")}
+_RO_IP_FLAGS = frozenset((
+    "-4", "-6", "-o", "-oneline", "-s", "-stat", "-stats", "-br", "-brief",
+    "-d", "-details", "-j", "-json", "-r", "-resolve", "-c", "-color",
+))
+_RO_IP_OBJECTS = frozenset(("addr", "address", "route", "link", "neigh"))
+_RO_IP_MUTATING = frozenset((
+    "add", "del", "delete", "set", "change", "chg", "replace", "rep",
+    "flush", "append", "prepend", "save", "restore", "monitor",
+))
+_RO_HOSTNAME_FLAGS = frozenset((
+    "-f", "--fqdn", "--long", "-s", "--short", "-i", "--ip-address",
+    "-I", "--all-ip-addresses", "-d", "--domain", "-a", "--alias",
+    "-A", "--all-fqdns", "-y", "--yp", "--nis",
+))
+_RO_OPENSSL_VER_FLAGS = frozenset(("-a", "-v", "-b", "-o", "-f", "-p", "-d", "-e", "-m", "-r"))
+_RO_OPENSSL_X509_FORBIDDEN = frozenset((
+    "-out", "-signkey", "-CA", "-CAkey", "-CAcreateserial", "-CAserial",
+    "-req", "-key", "-clrext", "-addtrust", "-addreject", "-setalias",
+    "-clrtrust", "-clrreject",
+))
+
+
+def _sed_expression_problem(expr):
+    """Refuse every sed command but the printing, deleting, quitting, branching and substituting ones.
+
+    The script is read command by command (addresses first), so a w, W, e, r or R command is found after an
+    address as well, and a substitution's e, w and W flags are refused. Only s and y take a delimited body."""
+    n = len(expr)
+    pos = [0]
+
+    def skip_delimited(delim):
+        while pos[0] < n:
+            if expr[pos[0]] == "\\":
+                pos[0] += 2
+                continue
+            if expr[pos[0]] == delim:
+                pos[0] += 1
+                return True
+            pos[0] += 1
+        return False
+
+    while pos[0] < n:
+        while pos[0] < n and expr[pos[0]] in " \t;":
+            pos[0] += 1
+        if pos[0] >= n:
+            break
+        # optional addresses: numbers, $, ~, +, commas, /regex/, \cregexc, and !
+        while pos[0] < n:
+            ch = expr[pos[0]]
+            if ch in "0123456789$,~+":
+                pos[0] += 1
+            elif ch == "/":
+                pos[0] += 1
+                if not skip_delimited("/"):
+                    return "sed regex address is not closed"
+            elif ch == "\\" and pos[0] + 1 < n:
+                delim = expr[pos[0] + 1]
+                pos[0] += 2
+                if not skip_delimited(delim):
+                    return "sed regex address is not closed"
+            elif ch in " \t!":
+                pos[0] += 1
+            else:
+                break
+        if pos[0] >= n:
+            break
+        cmd = expr[pos[0]]
+        if cmd in "{};":
+            pos[0] += 1
+            continue
+        if cmd in "sy":
+            pos[0] += 1
+            if pos[0] >= n:
+                return "sed substitution is incomplete"
+            delim = expr[pos[0]]
+            pos[0] += 1
+            if not skip_delimited(delim) or not skip_delimited(delim):
+                return "sed substitution is not closed"
+            if cmd == "s":
+                while pos[0] < n and expr[pos[0]] not in ";}\n":
+                    if expr[pos[0]] in "ewW":
+                        return "sed substitution flags e, w and W are forbidden"
+                    pos[0] += 1
+            continue
+        if cmd in "pPdDqQnNlxhHgG=":
+            pos[0] += 1
+            while pos[0] < n and expr[pos[0]] in "0123456789 ":
+                pos[0] += 1
+            continue
+        if cmd in ":btT":
+            pos[0] += 1
+            while pos[0] < n and expr[pos[0]] not in ";}":
+                pos[0] += 1
+            continue
+        return "sed command %r is not a read-only command" % cmd
+    return None
+
+
+def _acting_option(prog, args):
+    """The first argument of prog that acts on the host instead of reading it, or None."""
+    short, long_name = _RO_ACTING_OPTIONS.get(prog, ("", ""))
+    for arg in args:
+        if arg == "--":
+            break
+        if arg.startswith("--"):
+            name = arg[2:].split("=", 1)[0]
+            if name and long_name.startswith(name):
+                return arg
+        elif arg.startswith("-") and short and short in arg[1:]:
+            return arg
+    return None
+
+
+def _readonly_linux_problem(cmd):
+    if not isinstance(cmd, str):
+        return "command must be a string"
+    text = cmd.strip()
+    if not text:
+        return "command is empty"
+    if _RO_CONTROL_RE.search(text):
+        return "control characters or newlines are forbidden"
+    # A backslash that ends the line is refused whether it escapes a character or another backslash.
+    if text.endswith("\\"):
+        return "trailing backslash"
+    segments = []
+    current = []
+    word = []
+    has_word = False
+    expect_cmd = True
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch in (" ", "\t"):
+            if has_word:
+                current.append("".join(word))
+                word = []
+                has_word = False
+            i += 1
+            continue
+        if ch == "'":
+            has_word = True
+            end = text.find("'", i + 1)
+            if end < 0:
+                return "unclosed single quote"
+            word.append(text[i + 1:end])
+            i = end + 1
+            expect_cmd = False
+            continue
+        if ch == '"':
+            has_word = True
+            i += 1
+            closed = False
+            while i < n:
+                c = text[i]
+                if c == "\\":
+                    word.append(text[i + 1])
+                    i += 2
+                    continue
+                if c == '"':
+                    closed = True
+                    i += 1
+                    break
+                if c == "`" or (c == "$" and i + 1 < n and text[i + 1] == "("):
+                    return "command substitution is forbidden"
+                word.append(c)
+                i += 1
+            if not closed:
+                return "unclosed double quote"
+            expect_cmd = False
+            continue
+        if ch == "\\":
+            has_word = True
+            word.append(text[i + 1])
+            i += 2
+            expect_cmd = False
+            continue
+        if not has_word and text[i:i + 4] == "2>&1":
+            nxt = text[i + 4:i + 5]
+            if nxt in ("", " ", "\t", "|", ";") or text[i + 4:i + 6] == "&&":
+                if not current:
+                    return "2>&1 must follow a command"
+                i += 4
+                continue
+            return "redirection other than 2>&1 is forbidden"
+        if ch == "`" or (ch == "$" and i + 1 < n and text[i + 1] == "("):
+            return "command substitution is forbidden"
+        if ch in ("(", ")", "{", "}"):
+            return "subshell or brace group is forbidden"
+        if ch in (">", "<"):
+            return "redirection is forbidden"
+        if ch == "&":
+            if i + 1 < n and text[i + 1] == "&":
+                if has_word:
+                    current.append("".join(word))
+                    word = []
+                    has_word = False
+                if not current:
+                    return "empty command segment"
+                segments.append(current)
+                current = []
+                expect_cmd = True
+                i += 2
+                continue
+            return "background & or &> is forbidden"
+        if ch == "|":
+            if i + 1 < n and text[i + 1] == "&":
+                return "|& is forbidden"
+            if has_word:
+                current.append("".join(word))
+                word = []
+                has_word = False
+            if not current:
+                return "empty pipeline segment"
+            segments.append(current)
+            current = []
+            expect_cmd = True
+            i += 2 if (i + 1 < n and text[i + 1] == "|") else 1
+            continue
+        if ch == ";":
+            if i + 1 < n and text[i + 1] == ";":
+                return ";; is forbidden"
+            if has_word:
+                current.append("".join(word))
+                word = []
+                has_word = False
+            if not current:
+                return "empty command segment"
+            segments.append(current)
+            current = []
+            expect_cmd = True
+            i += 1
+            continue
+        if not has_word and ch == "#":
+            return "shell comment is forbidden"
+        has_word = True
+        word.append(ch)
+        expect_cmd = False
+        i += 1
+    if expect_cmd and not has_word and not current:
+        return "trailing separator"
+    if has_word:
+        current.append("".join(word))
+    if not current:
+        return "empty command segment"
+    segments.append(current)
+    for seg in segments:
+        prog, args = seg[0], seg[1:]
+        if not prog or "=" in prog or "/" in prog:
+            return "command must be a bare whitelisted program name: %r" % prog
+        if prog in _RO_SIMPLE:
+            acting = _acting_option(prog, args)
+            if acting is not None:
+                return "%s option acts on the host instead of reading it: %s" % (prog, acting)
+            continue
+        if prog not in _RO_SPECIAL:
+            return "program not in read-only allowlist: %s" % prog
+        if prog == "ip":
+            idx = 0
+            while idx < len(args) and args[idx].startswith("-"):
+                if args[idx] in _RO_IP_FLAGS or args[idx].startswith("-color="):
+                    idx += 1
+                else:
+                    return "ip option not allowed: %s" % args[idx]
+            if idx >= len(args) or args[idx] not in _RO_IP_OBJECTS:
+                return "ip only allows addr/address/route/link/neigh"
+            rest = args[idx + 1:]
+            if rest:
+                if any(tok in _RO_IP_MUTATING for tok in rest):
+                    return "mutating ip subcommand forbidden"
+                if rest[0] not in ("show", "list", "dev"):
+                    return "ip subcommand must be show/list/dev"
+        elif prog == "ifconfig":
+            if len(args) > 1 or (len(args) == 1 and args[0] not in ("-a", "-s") and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:@-]*", args[0])):
+                return "ifconfig only allows bare or single interface read"
+        elif prog == "arp":
+            for a in args:
+                if a == "--":
+                    break
+                if a in ("--set", "--delete", "--file") or (a.startswith("-") and not a.startswith("--") and any(c in a[1:] for c in "sdf")):
+                    return "mutating arp option forbidden: %s" % a
+        elif prog == "date":
+            end_opts = False
+            idx = 0
+            while idx < len(args):
+                a = args[idx]
+                if not end_opts and a == "--":
+                    end_opts = True
+                elif not end_opts and a.startswith("--"):
+                    if a == "--set" or a.startswith("--set=") or a == "--file" or a.startswith("--file="):
+                        return "date option forbidden: %s" % a
+                    if a in ("--date", "--reference"):
+                        idx += 1
+                elif not end_opts and a.startswith("-") and len(a) > 1:
+                    for k, f in enumerate(a[1:]):
+                        if f in ("s", "f"):
+                            return "date option forbidden: %s" % a
+                        if f == "I":
+                            break
+                        if f in ("d", "r"):
+                            if k == len(a) - 2:
+                                idx += 1
+                            break
+                elif not a.startswith("+"):
+                    return "setting date is forbidden"
+                idx += 1
+        elif prog == "hostname":
+            if any(a not in _RO_HOSTNAME_FLAGS for a in args):
+                return "hostname only allows read-only flags"
+        elif prog == "sort":
+            for a in args:
+                if a == "--":
+                    break
+                if a in ("-o", "--output") or a.startswith("--output=") or a.startswith("--compress-program") or (a.startswith("-") and not a.startswith("--") and "o" in a[1:]):
+                    return "sort write/exec option forbidden"
+        elif prog == "uniq":
+            pos = 0
+            end_opts = False
+            idx = 0
+            while idx < len(args):
+                a = args[idx]
+                if not end_opts and a == "--":
+                    end_opts = True
+                elif not end_opts and a.startswith("-") and len(a) > 1:
+                    if a in ("-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars"):
+                        idx += 1
+                else:
+                    pos += 1
+                    if pos > 1:
+                        return "uniq output file forbidden"
+                idx += 1
+        elif prog == "sed":
+            has_quiet = False
+            scripts = []
+            explicit = False
+            end_opts = False
+            idx = 0
+            while idx < len(args):
+                a = args[idx]
+                if not end_opts and a == "--":
+                    end_opts = True
+                elif not end_opts and a.startswith("--"):
+                    if a == "--in-place" or a.startswith("--in-place=") or a == "--file" or a.startswith("--file="):
+                        return "sed mutating/file option forbidden"
+                    if a in ("--quiet", "--silent"):
+                        has_quiet = True
+                    elif a == "--expression":
+                        idx += 1
+                        if idx >= len(args):
+                            return "sed missing expression"
+                        scripts.append(args[idx])
+                        explicit = True
+                    elif a.startswith("--expression="):
+                        scripts.append(a[len("--expression="):])
+                        explicit = True
+                elif not end_opts and a.startswith("-") and len(a) > 1:
+                    for k, f in enumerate(a[1:]):
+                        if f in ("i", "f"):
+                            return "sed mutating/file option forbidden"
+                        if f == "n":
+                            has_quiet = True
+                        if f == "e":
+                            rest = a[k + 2:]
+                            if rest:
+                                scripts.append(rest)
+                            else:
+                                idx += 1
+                                if idx >= len(args):
+                                    return "sed missing expression"
+                                scripts.append(args[idx])
+                            explicit = True
+                            break
+                elif not explicit:
+                    scripts.append(a)
+                    explicit = True
+                idx += 1
+            if not has_quiet:
+                return "sed requires -n/--quiet"
+            for sc in scripts:
+                problem = _sed_expression_problem(sc)
+                if problem is not None:
+                    return problem
+        elif prog == "awk":
+            progs = []
+            explicit = False
+            end_opts = False
+            idx = 0
+            while idx < len(args):
+                a = args[idx]
+                if not end_opts and a == "--":
+                    end_opts = True
+                elif not end_opts and a.startswith("--"):
+                    if a.startswith(("--file", "--include", "--load")):
+                        return "awk option forbidden: %s" % a
+                    if a == "--source":
+                        idx += 1
+                        if idx >= len(args):
+                            return "awk missing source"
+                        progs.append(args[idx])
+                        explicit = True
+                    elif a.startswith("--source="):
+                        progs.append(a[len("--source="):])
+                        explicit = True
+                    elif a in ("--field-separator", "--assign"):
+                        idx += 1
+                elif not end_opts and a.startswith("-") and len(a) > 1:
+                    if a[1] in ("f", "i", "l"):
+                        return "awk option forbidden: %s" % a
+                    if a == "-e":
+                        idx += 1
+                        if idx >= len(args):
+                            return "awk missing source"
+                        progs.append(args[idx])
+                        explicit = True
+                    elif a.startswith("-e"):
+                        progs.append(a[2:])
+                        explicit = True
+                    elif a in ("-F", "-v"):
+                        idx += 1
+                elif not explicit:
+                    progs.append(a)
+                    explicit = True
+                idx += 1
+            for pr in progs:
+                stripped = re.sub(r'"(?:\\.|[^"\\])*"', '""', pr)
+                if re.search(r"\bsystem\s*\(", stripped) or re.search(r"\bgetline\b", stripped) or re.search(r"(^|[^|])\|([^|]|$)", stripped) or ">>" in stripped or re.search(r"\bprintf?\b[^;{}]*>", stripped):
+                    return "awk system/getline/pipe/redirection forbidden"
+        elif prog == "find":
+            if any(re.match(r"^-(?:exec|execdir|ok|okdir|delete|fls|fprint|fprint0|fprintf)(?:$|=)", a, re.I) for a in args):
+                return "find mutating/exec option forbidden"
+        elif prog == "curl":
+            if args not in (["-V"], ["--version"]):
+                return "curl only allows -V/--version"
+        elif prog in ("nghttp", "h2load"):
+            if args != ["--version"]:
+                return "%s only allows --version" % prog
+        elif prog == "openssl":
+            if not args:
+                return "openssl requires subcommand"
+            if args[0] == "version":
+                if any(a not in _RO_OPENSSL_VER_FLAGS for a in args[1:]):
+                    return "openssl version flag not allowed"
+            elif args[0] == "x509":
+                if "-noout" not in args[1:] or any(a in _RO_OPENSSL_X509_FORBIDDEN for a in args[1:]):
+                    return "openssl x509 must be read-only (-noout)"
+            else:
+                return "openssl only allows version or x509 -noout"
+    return None
+_HEX64_RE = re.compile(r"^[a-f0-9]{64}$")
+_SRC_HEX64_RE = re.compile(r"^src:[a-f0-9]{64}$")
+_SERVICE_NAME_RE = re.compile(r"^[a-z][a-z0-9_.-]*$")
+
+
+def _service_ready_for_dispatch(reading: dict[str, Any]) -> bool:
+    """Return whether a service reading satisfies dispatch readiness without rewriting raw probe facts."""
+    if not isinstance(reading, dict) or reading.get("registered") is False:
+        return False
+    binding = reading.get("binding_sha256")
+    if not isinstance(binding, str) or not _HEX64_RE.fullmatch(binding):
+        return False
+    if reading.get("provisioned_in_task") is True:
+        if reading.get("ok") is not None or reading.get("available") is not None:
+            return False
+        upstream = reading.get("upstream")
+        if (not isinstance(upstream, dict) or upstream.get("registered") is False
+                or upstream.get("provisioned_in_task") is True):
+            return False
+        if "name" in reading and upstream.get("name") == reading.get("name"):
+            return False
+        up_binding = upstream.get("binding_sha256")
+        return (upstream.get("ok") is True and upstream.get("available") is True
+                and isinstance(up_binding, str) and bool(_HEX64_RE.fullmatch(up_binding)))
+    if reading.get("ok") is True and reading.get("available") is True:
+        return True
+    if reading.get("ok") is False and reading.get("available") is False:
+        rejection = reading.get("client_rejection")
+        if not isinstance(rejection, dict):
+            return False
+        resp_sha = rejection.get("response_sha256")
+        source = rejection.get("source")
+        apps = rejection.get("applications")
+        if (not isinstance(resp_sha, str) or not _HEX64_RE.fullmatch(resp_sha)
+                or ("response_sha256" in reading and reading.get("response_sha256") != resp_sha)
+                or not isinstance(source, str) or not _SRC_HEX64_RE.fullmatch(source)
+                or not isinstance(apps, list) or not apps
+                or any(not isinstance(p, str) or not _SERVICE_NAME_RE.fullmatch(p) for p in apps)
+                or len(set(apps)) != len(apps)):
+            return False
+        return True
+    return False
 
 
 class ToolError(RuntimeError):
+    pass
+
+
+class DeviceAuthenticationRefused(ToolError):
     pass
 
 
@@ -87,9 +600,12 @@ TOOL_SPECS: list[dict[str, Any]] = [
      "description": "Who holds the bed lease and whether a run is in progress.",
      "input_schema": _schema({}, [])},
     {"name": "env_prepare", "scope": "jumphost:run", "read_only": True,
-     "description": "Check the bed before running cases: framework files present, framework conf "
+     "description": "With services_only, read only the named registered services under the lease. This does not check job readiness. "
+                    "Check the bed before running cases: framework files present, framework conf "
                     "readable, devices reachable, the device's own build matches the gateway's "
                     "bundle build, destructive-command rules and credential literals available. "
+                    "rules_identity is the sha256 of the rules file the gateway checks workbooks with, plus the id, "
+                    "schema and version that file declares; it is absent when the file cannot be read. "
                     "device_count is how many devices the framework conf lists (APV_0 .. "
                     "APV_<device_count-1>); a case can only use those. conf.device_ips gives "
                     "their management IPs in conf order (conf.device_names their names when the "
@@ -98,6 +614,9 @@ TOOL_SPECS: list[dict[str, Any]] = [
                     "is refused; without it the result says build_checked=false. "
                     "Read-only; needs your lease.",
      "input_schema": _schema({**LEASE_PROPS,
+                              "services_only": {"type": "boolean"},
+                              "services": {"type": "array", "uniqueItems": True,
+                                           "items": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]*$"}},
                               "device_build": {"type": "string", "description": "Build the "
                                                "cases were compiled for; must equal this bed's."}},
                              ["lease_id", "token"])},
@@ -160,12 +679,21 @@ TOOL_SPECS: list[dict[str, Any]] = [
                     "rc is the process exit code and does not itself establish a case verdict.",
      "input_schema": _schema({"task_id": {"type": "string"}}, ["task_id"])},
     {"name": "probe_show", "scope": "jumphost:run", "read_only": True,
-     "description": "Run one read-only show/get command on a device and return its output. "
-                    "One line of at most 200 characters starting with show or get; arguments use "
-                    "letters, digits, spaces and _ . , : / @ % + = * \" ' - only (no pipes, "
-                    "';', '&', '$', backticks, redirection or control characters). "
-                    "truncated=true means the device prompt did not come back in time and the "
-                    "output may be incomplete. Needs your lease.",
+     "description": "Run one read-only command on a device or on a bed host and return its output. "
+                    "device_index selects the target (default 0). An index inside the framework conf's "
+                    "device list is an APV device: one line starting with show or get; arguments use "
+                    "letters, digits, spaces and _ . , : / @ % + = * \" ' - "
+                    "only (no pipes, ';', '&', '$', backticks, redirection or control characters). "
+                    "When the device refuses a show command at its current CLI level (it answers only "
+                    "with a caret) and the framework carries its engineer-mode helper, the gateway "
+                    "repeats the command in engineer mode, then in config mode, and names the mode "
+                    "that answered in note. An index from 2 to 9 beyond the devices is a bed "
+                    "host (2 clientc, 3 clientd, 4 cliente, 5 routera, 6 routerb, 7 server213, "
+                    "8 server231, 9 server232): one read-only Linux line from a fixed list of reading "
+                    "programs (cat, grep, ls, ss, ip addr show, ...), "
+                    "joined only by pipes, ';' and '&&'; no redirection except 2>&1, no substitution, "
+                    "no options that write or act on the host. truncated=true means the output may be incomplete. "
+                    "Needs your lease.",
      "input_schema": _schema({**LEASE_PROPS,
                               "command": {"type": "string"},
                               "device_index": {"type": "integer", "minimum": 0}},
@@ -177,7 +705,8 @@ TOOL_SPECS: list[dict[str, Any]] = [
                     "(reachability, VIP and trigger-host choice, real-server addresses) read it. "
                     "services lists the bed's standing services from the gateway config "
                     "({host, ip, proto, port, note}; proto is http/https/tcp/udp/dns; empty when "
-                    "none are configured). Cached on the gateway; refresh=true re-probes. Needs "
+                    "none are configured). observation.interfaces_sha256 binds all probed interfaces, "
+                    "including management addresses. Cached for this lease; refresh=true re-probes. Needs "
                     "your lease.",
      "input_schema": _schema({**LEASE_PROPS, "refresh": {"type": "boolean"}},
                              ["lease_id", "token"])},
@@ -200,16 +729,21 @@ TOOL_SPECS: list[dict[str, Any]] = [
 
 
 class Gateway:
-    def __init__(self, cfg: GatewayConfig, auth: StaticSecretAuth | None = None):
+    def __init__(self, cfg: GatewayConfig, auth: StaticSecretAuth | None = None, *, service_authorization=None):
+        self._service_authorization = service_authorization
         self.cfg = cfg
         self.state = StateStore(cfg.state_dir, cfg.lease_ttl_s)
         self.auth = auth or StaticSecretAuth.from_config(cfg)
         self._progress = threading.local()
         self._grammar_lock = threading.Lock()
-        self._grammar: tuple[tuple[int, int], dict[str, Any]] | None = None
+        self._grammar: tuple[tuple[int, int, int, int], dict[str, Any], dict[str, Any]] | None = None
         self._literals: tuple[float, frozenset[str]] | None = None
         # The build env_prepare saw the devices report, by lease: the runner's --build (its result table) follows it.
         self._observed_builds: dict[str, str] = {}
+        self._topology_lease: str | None = None
+        self._recovery_lease: str | None = None
+        self._device_login_blocked = False
+        self._blocked_service_auth: set[str] = set()
         self.audit_path = cfg.state_dir / "audit.log"
         self._audit = AuditChain(self.audit_path)
         self._audit_delivery_lock = threading.Lock()
@@ -297,6 +831,7 @@ class Gateway:
                        request_id=args.get("request_id"),stage=stage,reached_device=reached,
                        reason=framework.redact(str(exc)[:500], secrets))
             return framework.redact({"ok": False, "error": str(exc), "stage":stage,"reached_device":reached,
+                                     **({"authentication_failed": True} if isinstance(exc, DeviceAuthenticationRefused) else {}),
                                      **({'request_record':'none'} if name in SUBMIT_TOOLS and not args.get('request_id') else {}),
                                      **({"problems": problems} if problems else {})}, secrets)
         finally:
@@ -448,9 +983,9 @@ class Gateway:
         configured build (a client that never ran env_prepare, or a gateway restarted in between)."""
         return self._observed_builds.get(lease["lease_id"], self.cfg.build)
 
-    def grammar(self) -> dict[str, Any]:
-        """自毁规则等文法：跳板机本地文件（hub.grammar_file），由运维随 hub 的规则资产更新，按 mtime 重读。
-        文件不在或不是 JSON 就拒绝上机，不猜。"""
+    def _load_grammar(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Read hub.grammar_file (again when the file changed) and its identity: the sha256 of the bytes read and
+        the id, schema and version the file declares. A missing, unreadable or non-JSON file is refused, not guessed."""
         path = self.cfg.grammar_file
         with self._grammar_lock:
             try:
@@ -458,16 +993,38 @@ class Gateway:
             except OSError:
                 raise ToolError(f"rules file missing on the jumphost: {path} (publish the hub's "
                                 "rule asset there before submitting)") from None
-            key = (info.st_mtime_ns, info.st_size)
+            # The identity is the hash of the content, so a replaced file must not be answered from the cache: a copy
+            # of the same size with its times preserved keeps mtime and size, and changes inode and ctime.
+            key = (info.st_ino, info.st_ctime_ns, info.st_mtime_ns, info.st_size)
             if self._grammar is None or self._grammar[0] != key:
                 try:
-                    data = json.loads(path.read_text(encoding="utf-8"))
-                except ValueError as exc:
+                    raw = path.read_bytes()
+                except OSError:
+                    raise ToolError(f"rules file unreadable on the jumphost: {path}") from None
+                try:
+                    data = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError) as exc:
                     raise ToolError(f"rules file is not valid JSON: {path} ({exc})") from None
                 if not isinstance(data, dict):
                     raise ToolError(f"rules file must be a JSON object: {path}")
-                self._grammar = (key, data)
-            return self._grammar[1]
+                identity = {
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                    **{k: data[k] for k in ("id", "schema", "version")
+                       if isinstance(data.get(k), (str, int, float)) and not isinstance(data.get(k), bool)
+                       and data.get(k) != ""},
+                }
+                self._grammar = (key, data, identity)
+            return self._grammar[1], dict(self._grammar[2])
+
+    def grammar(self) -> dict[str, Any]:
+        """自毁规则等文法：跳板机本地文件（hub.grammar_file），由运维随 hub 的规则资产更新，文件变了就重读。
+        文件不在或不是 JSON 就拒绝上机，不猜。"""
+        return self._load_grammar()[0]
+
+    def rules_identity(self) -> dict[str, Any]:
+        """The identity of the rules file the gateway checks with: sha256 of its bytes, plus the id, schema and
+        version it declares. Refused like grammar() when the file cannot be read."""
+        return self._load_grammar()[1]
 
     def credential_literals(self) -> frozenset[str]:
         """框架 lib/ 与 smoke_test/ 源码里的凭据字面量（与 InfoTest 镜像同一范围）。
@@ -519,6 +1076,8 @@ class Gateway:
 
     def lease_release(self, caller: Caller, args: dict[str, Any]) -> dict[str, Any]:
         self.state.release(caller.subject, str(args.get("lease_id") or ""), args.get("token"))
+        if args.get("lease_id") == self._recovery_lease:
+            self._recovery_lease = None
         self._observed_builds.pop(str(args.get("lease_id") or ""), None)
         self.audit("lease_released", subject=caller.subject, lease_id=args.get("lease_id"))
         return {"released": True}
@@ -532,14 +1091,78 @@ class Gateway:
         return status
 
     # ── 环境自检 ──────────────────────────────────────────
+    def _check_device_login(self) -> None:
+        if self._device_login_blocked or (self.cfg.pin_device_keys and (self.cfg.state_dir / 'device-login-refused').exists()):
+            raise DeviceAuthenticationRefused("device authentication was refused; check the device section before restarting the gateway")
+
+    def _device_probe(self, command: str, index: int) -> dict[str, Any]:
+        self._check_device_login()
+        reply = framework.probe(self.cfg, command, self.cfg.build, index)
+        if reply.get("authentication_failed") is True:
+            self._device_login_blocked = True
+            if self.cfg.pin_device_keys:
+                (self.cfg.state_dir / 'device-login-refused').touch(mode=0o600)
+            self._observed_builds.clear()
+            self._check_device_login()
+        return reply
+
+    def _read_one_service(self, name: str, registered: dict[str, dict[str, Any]],
+                          cache: dict[str, dict[str, Any]], *, allow_provisioned: bool = True) -> dict[str, Any]:
+        if name in cache:
+            return copy.deepcopy(cache[name])
+        service = registered.get(name)
+        if service is None:
+            reading: dict[str, Any] = {"name": name, "registered": False, "ok": False}
+        elif not allow_provisioned and service.get("provisioned_in_task") is True:
+            reading = {"name": name, "available": None, "ok": None}
+        elif service.get("auth_ref") in self._blocked_service_auth:
+            reading = {"name": name, "available": None, "ok": None}
+        else:
+            def read_upstream(upstream_name: str) -> dict[str, Any] | None:
+                target = registered.get(upstream_name)
+                if not valid_upstream_target(service, target):
+                    return None
+                return self._read_one_service(upstream_name, registered, cache, allow_provisioned=False)
+
+            reading = read_service(
+                service, self._service_authorization, cfg=self.cfg, device_probe=self._device_probe,
+                upstream_reader=read_upstream if service.get("provisioned_in_task") is True else None,
+            )
+            if reading.get("authenticated") is False and "auth_ref" in service:
+                self._blocked_service_auth.add(service["auth_ref"])
+        cache[name] = copy.deepcopy(reading)
+        return reading
+
+    def _read_services(self, names):
+        registered = {s["name"]: s for s in self.cfg.bed_services if "name" in s}
+        cache: dict[str, dict[str, Any]] = {}
+        return [self._read_one_service(name, registered, cache) for name in names]
+
     def env_prepare(self, caller: Caller, args: dict[str, Any]) -> dict[str, Any]:
         # 客户端按哪个构建编的用例：与设备自述的构建不符就不 ready（老客户端不带，照查但注明没核对）。床上装的构建
         # 以设备自述为准（build_install 之后就变了）；配置的 hub.build 只定框架登录设备用哪一段凭据。
+        resources = args.get("services", [])
+        if (not isinstance(resources, list) or
+                not all(isinstance(v, str) and re.fullmatch("[a-z][a-z0-9_.-]*", v) for v in resources)
+                or len(set(resources)) != len(resources)):
+            raise ToolError("services must be a list of distinct registered names")
+        if type(args.get("services_only", False)) is not bool:
+            raise ToolError("services_only must be boolean")
+        if args.get("services_only"):
+            if not resources or "device_build" in args:
+                raise ToolError("services_only needs at least one service and no device_build")
+            self._lease(caller, args)
+            with self.state.bed_lock() as locked:
+                if not locked:
+                    raise ToolError("bed busy: a run is in progress")
+                self._set_stage("precheck")
+                return {"services": self._read_services(resources)}
         wanted = args.get("device_build")
         build_checked = wanted not in (None, "")
         if build_checked and not mysql_safe_build(str(wanted)):
             raise ToolError(f"device_build {str(wanted)!r} is not a build name")
         lease = self._lease(caller, args)
+        self._recovery_lease = None
         self._set_stage('precheck')
         checks: list[dict[str, Any]] = []
 
@@ -553,7 +1176,7 @@ class Gateway:
         try:
             parser = framework.read_conf(cfg)
             ips = framework.device_ips(parser)
-            framework.device_credentials(parser, cfg.build)
+            framework.device_credentials(parser, cfg.build, cfg.device_section)
             add("framework_conf", bool(ips), f"{len(ips)} device(s) in conf: "
                 + ", ".join(f"APV_{i}" for i in range(len(ips))))
             # hub 结果解析按 conf 顺序把 runner 日志行归到 APV_<i>：IP 按 conf 原顺序交出，
@@ -568,10 +1191,13 @@ class Gateway:
         for index, ip in enumerate(ips):
             add(f"device_{index}_reachable", framework.device_reachable(ip), f"tcp/22 on device {index}")
         grammar: dict[str, Any] = {}
+        rules_id: dict[str, Any] | None = None
         try:
-            grammar = self.grammar()
+            # One read gives the rules and the identity of those same bytes.
+            grammar, rules_id = self._load_grammar()
             gates.load_patterns(grammar)
-            add("destructive_rules", True, "from the server bundle")
+            declared = ", ".join(f"{k}={rules_id[k]}" for k in ("sha256", "id", "schema", "version") if k in rules_id)
+            add("destructive_rules", True, f"from the server bundle ({declared})")
         except Exception as exc:  # noqa: BLE001
             add("destructive_rules", False, str(exc))
         try:
@@ -580,6 +1206,9 @@ class Gateway:
             add("credential_literals", False, str(exc))
         probe_spec = (grammar.get("bed_probes") or {}).get("build") or {}
         reported = None
+        builds = []
+        login_bindings: list[bool] = []
+        self._observed_builds.pop(lease["lease_id"], None)
         if ips and probe_spec.get("cmd") and probe_spec.get("extract"):
             self._set_stage('bed_busy')
             with self.state.bed_lock() as locked:
@@ -587,37 +1216,77 @@ class Gateway:
                     add("device_build", False, "bed busy (a run is in progress)")
                 else:
                     self._set_stage("probe")
-                    out = framework.probe(cfg, str(probe_spec["cmd"]), cfg.build, 0)
-                    self._progress.reached |= bool(out.get("reached_device"))
-                    match = re.search(str(probe_spec["extract"]), out.get("output") or "")
-                    if match is None:
-                        add("device_build", False, out.get("error") or "build not found in output")
-                    else:
-                        reported = mysql_safe_build(match.group(1).strip())
-                        family = framework.credential_sections(parser, reported) == \
-                            framework.credential_sections(parser, cfg.build)
-                        asked = not build_checked or mysql_safe_build(str(wanted)) == reported
-                        add("device_build", family and asked,
-                            f"device reports {reported}"
-                            + ("" if family else f", which the framework logs into with other credentials than the "
-                               f"gateway's {cfg.build}")
+                    for index in range(len(ips)):
+                        out = self._device_probe(str(probe_spec["cmd"]), index)
+                        self._progress.reached |= bool(out.get("reached_device"))
+                        complete = not ("error" in out or out.get("syntax_error") or out.get("truncated")
+                                        or out.get("reached_device") is False)
+                        match = re.search(str(probe_spec["extract"]), out.get("output") or "") if complete else None
+                        if cfg.recovery and match and (out.get("reached_device") is not True or
+                                re.compile(str(probe_spec["extract"])).search(out["output"], match.end())):
+                            match = None
+                        observed = mysql_safe_build(match.group(1).strip()) if match else None
+                        builds.append({"device_index": index, "build": observed})
+                        if not observed:
+                            add("device_build", False, out.get("error") or "build not found in output")
+                            break
+                        family = framework.credential_sections(parser, observed) == [framework.device_section(parser, cfg.build, cfg.device_section)]
+                        login_bindings.append(family)
+                        asked = not build_checked or mysql_safe_build(str(wanted)) == observed
+                        add("device_build", family and asked and observed == builds[0]["build"],
+                            f"device {index} reports {observed}"
+                            + ("" if family else f", which the framework logs into with other credentials than the gateway's {cfg.build}")
                             + ("" if asked else f", not the client's {mysql_safe_build(str(wanted))}"))
-                        if family:
-                            # The runner names its result table after the build the devices run.
+                    if len(builds) == len(ips) and all(b["build"] == builds[0]["build"] for b in builds):
+                        reported = builds[0]["build"]
+                        if reported and all(c["ok"] for c in checks):
                             self._observed_builds[lease["lease_id"]] = reported
         else:
             add("device_build", False, "no bed_probes.build in the bundle grammar")
-        out = {"ready": all(c["ok"] for c in checks), "checks": checks,
+        readings = []
+        if resources:
+            with self.state.bed_lock() as locked:
+                if not locked:
+                    raise ToolError("bed busy: a run is in progress")
+                readings = self._read_services(resources)
+            for reading in readings:
+                add("service", _service_ready_for_dispatch(reading), reading["name"])
+        out = {"ready": all(c["ok"] for c in checks), "checks": checks, "device_builds": builds,
+               **({"services": readings} if resources else {}),
                "build_checked": build_checked, "device_count": len(ips),
                **({"device_build": reported} if reported else {}),
                "stage":self._progress.stage,"reached_device":self._progress.reached}
         # conf 读不到就没有 conf 字段：空数组会冒充“读到了、零台设备”
         if conf is not None:
             out["conf"] = conf
+        # Likewise no rules_identity when the rules file cannot be read: absent is not an empty identity.
+        if rules_id is not None:
+            out["rules_identity"] = rules_id
+        if cfg.recovery:
+            # A partial installation can never qualify a bed for normal work. Check the
+            # separately pinned request and every observed position, including unchanged ones.
+            goal = mysql_safe_build(cfg.recovery.image.rsplit(".", 1)[0])
+            actual = tuple(row["build"] for row in builds)
+            pending = [i for i, build in enumerate(actual) if build is not None and build != goal]
+            bound = (not build_checked and len(ips) == len(actual) == len(login_bindings)
+                     and all(login_bindings) and actual == cfg.recovery.builds
+                     and goal in actual and bool(pending)
+                     and not self.state.has_task_digest(INSTALL_MODULE, cfg.recovery.request_sha256)
+                     and all(c["ok"] for c in checks if c["check"] != "device_build"))
+            if bound:
+                _, inventory = framework.upgrade_inventory(cfg)
+                bound = all(c["ok"] for c in inventory)
+            out["recovery"] = {"ready": bound, "pending": pending, "target": goal,
+                               "request_sha256": cfg.recovery.request_sha256}
+            if bound:
+                self._recovery_lease = lease["lease_id"]
         return out
 
     # ── 上机 ──────────────────────────────────────────────
     def case_submit(self, caller: Caller, args: dict[str, Any]) -> dict[str, Any]:
+        self._check_device_login()
+        if self.cfg.recovery:
+            raise ToolError("this gateway only accepts the registered installation recovery")
         try:
             data = base64.b64decode(str(args.get("xlsx_b64") or ""), validate=True)
         except (binascii.Error, ValueError):
@@ -626,7 +1295,11 @@ class Gateway:
         lease = self._lease(caller, args)
         self._set_stage("precheck")
         frozen = gates.freeze(data)
-        device_count = len(framework.device_ips(framework.read_conf(self.cfg)))
+        if frozen.managed_execution is not None and not args.get("request_id"):
+            raise ToolError("managed execution requires request_id")
+        parser = framework.read_conf(self.cfg)
+        framework.device_section(parser, self.cfg.build, self.cfg.device_section)
+        device_count = len(framework.device_ips(parser))
         gates.check(frozen, grammar=self.grammar(), credential_literals=self.credential_literals(),
                     device_count=device_count)
         submit = framework.safe(frozen.autoids[0], "autoid")
@@ -636,6 +1309,7 @@ class Gateway:
             raise ToolError("bed busy: another run or device operation is in progress")
         try:
             # 冻结、取规则、抽凭据字面量可能要几十秒：租约在这期间过期或被接管，就不能再上机
+            self._check_device_login()
             lease = self._lease(caller, args)
             self._set_stage("staging")
             task_id = f"cex_{random_secrets.token_hex(16)}"
@@ -645,7 +1319,7 @@ class Gateway:
             self.state.record_task(
                 task_id=task_id, lease_id=lease["lease_id"], token=lease["token"],
                 holder=caller.subject, module=module, autoid=submit, build=build,
-                case_ids=list(frozen.autoids), xlsx_sha256=frozen.sha256,
+                case_ids=list(frozen.autoids), xlsx_sha256=frozen.sha256, managed_execution=frozen.managed_execution,
                 staging_dir=staged["staging_dir"], deliver_epoch=deliver_epoch,
                 created_at=time.time(), request_id=args.get("request_id"))
             if args.get('request_id'):
@@ -661,6 +1335,7 @@ class Gateway:
                 "submit_autoid": submit, "module": module}
 
     def build_install(self, caller: Caller, args: dict[str, Any]) -> dict[str, Any]:
+        self._check_device_login()
         try:
             data = base64.b64decode(str(args.get("install_b64") or ""), validate=True)
             request = json.loads(data.decode("utf-8"))
@@ -684,20 +1359,32 @@ class Gateway:
         digest = hashlib.sha256(data).hexdigest()
         lease = self._lease(caller, args)
         self._set_stage("precheck")
-        cases = framework.upgrade_case_files(self.cfg, len(framework.device_ips(framework.read_conf(self.cfg))))
+        recovery = self.cfg.recovery
+        if recovery and (attempt is None or attempt < 2 or image != recovery.image
+                         or digest != recovery.request_sha256 or lease["lease_id"] != self._recovery_lease):
+            raise ToolError("installation recovery does not match the request and current lease observations")
+        cases, checks = framework.upgrade_inventory(self.cfg)
+        problems = [check["error"] for check in checks if not check["ok"]]
+        if problems:
+            raise framework.FrameworkError("; ".join(problems))
         stage = framework.stage_request(self.cfg, image)
         self._set_stage("bed_busy")
         fd = self.state.try_bed_lock()
         if fd is None:
             raise ToolError("bed busy: another run or device operation is in progress")
         try:
+            self._check_device_login()
             lease = self._lease(caller, args)
+            if recovery:
+                if self._recovery_lease != lease["lease_id"] or self.state.has_task_digest(INSTALL_MODULE, digest):
+                    raise ToolError("installation recovery observations are no longer current")
+                self._recovery_lease = None
             self._set_stage("staging")
             task_id = f"cex_{random_secrets.token_hex(16)}"
             staged = framework.stage_install(self.cfg, task_id, data, digest, cases)
             deliver_epoch = time.time()
             case_ids = [case for case, _ in cases]
-            runner_build = self._runner_build(lease)
+            runner_build = mysql_safe_build(recovery.image.rsplit(".", 1)[0]) if recovery else self._runner_build(lease)
             self.state.record_task(
                 task_id=task_id, lease_id=lease["lease_id"], token=lease["token"],
                 holder=caller.subject, module=INSTALL_MODULE, autoid=case_ids[0], build=runner_build,
@@ -766,6 +1453,10 @@ class Gateway:
             # （0.4.7）：框架日志只记发出的命令，核验方要从会话里看“通过”是否建立在被设备拒绝的命令上
             if base is not None:
                 case["sessions"] = framework.case_sessions(base, case_id)
+                if task["module"] == INSTALL_MODULE and framework.is_install_staging(self.cfg, task["staging_dir"]):
+                    timeouts = framework.install_read_timeouts(case["sessions"])
+                    if timeouts:
+                        case["read_timeouts"] = timeouts
             cases.append(case)
         if "error" in queried:
             channel = "query_error"
@@ -791,20 +1482,52 @@ class Gateway:
     # ── 只读探测 ──────────────────────────────────────────
     def probe_show(self, caller: Caller, args: dict[str, Any]) -> dict[str, Any]:
         command = str(args.get("command") or "")
-        if (_CONTROL_RE.search(command) or len(command.strip()) > _PROBE_MAX
-                or not _PROBE_RE.match(command.strip())
-                or command.count('"') % 2 or command.count("'") % 2):
-            raise ToolError("probe_show takes one read-only line starting with show/get "
-                            f"(at most {_PROBE_MAX} characters; arguments limited to letters, "
-                            "digits, spaces and _ . , : / @ % + = * \" ' -)")
+        stripped = command.strip()
+        try:
+            index = int(args.get("device_index") or 0)
+        except (TypeError, ValueError):
+            raise ToolError("device_index must be a non-negative integer") from None
+        if index < 0:
+            raise ToolError("device_index must be a non-negative integer")
+        # The conf decides what an index means: its devices keep their indexes, and the bed hosts are the fixed
+        # indexes beyond them. A device is never shadowed by a host, and a host line never reaches a device.
+        try:
+            device_count = len(framework.device_ips(framework.read_conf(self.cfg)))
+        except framework.FrameworkError:
+            # Without the conf an index cannot be told apart. The lease is checked first, as for every other refusal
+            # of this tool, so that a caller who does not hold it is told nothing about the bed.
+            self._lease(caller, args)
+            self._set_stage("probe")
+            raise
+        host = None
+        if index >= device_count:
+            host = framework.HOST_PROBE_MAP.get(index)
+            if host is None:
+                hosts = sorted(i for i in framework.HOST_PROBE_MAP if i >= device_count)
+                allowed = ([f"0-{device_count - 1} (devices)"] if device_count else []) + \
+                          ([f"{hosts[0]}-{hosts[-1]} (bed hosts)"] if hosts else [])
+                raise ToolError(f"device_index {index} is not a target of this bed; allowed: {' or '.join(allowed)}")
+        if host is None:
+            if (_CONTROL_RE.search(command) or not _PROBE_RE.match(stripped)
+                    or command.count('"') % 2 or command.count("'") % 2):
+                raise ToolError("probe_show takes one read-only line starting with show/get "
+                                "(arguments limited to letters, digits, spaces and _ . , : / @ % + = * \" ' -)")
+        else:
+            if _CONTROL_RE.search(command) or not stripped:
+                raise ToolError("probe_show takes one non-empty read-only line")
+            problem = _readonly_linux_problem(stripped)
+            if problem is not None:
+                raise ToolError(f"probe_show read-only Linux check refused command: {problem}")
         self._lease(caller, args)
-        index = int(args.get("device_index") or 0)
         self._set_stage('bed_busy')
         with self.state.bed_lock() as locked:
             if not locked:
                 raise ToolError("bed busy: a run is in progress")
             self._set_stage('probe')
-            result = framework.probe(self.cfg, command.strip(), self.cfg.build, index)
+            # A bed host is read with the framework's own host credentials, not a device login, so a refused
+            # device login does not block it.
+            result = (self._device_probe(stripped, index) if host is None
+                      else framework.host_probe(self.cfg, stripped, index))
         self._set_stage("probe")
         self._progress.reached = bool(result.get("reached_device"))
         if "error" in result:
@@ -814,25 +1537,32 @@ class Gateway:
     def bed_topology(self, caller: Caller, args: dict[str, Any]) -> dict[str, Any]:
         from . import bed
 
-        self._lease(caller, args)
+        lease = self._lease(caller, args)
+        self._set_stage("probe")
+        self._check_device_login()
+        framework.device_section(framework.read_conf(self.cfg), self.cfg.build, self.cfg.device_section)
         cache = self.cfg.state_dir / "bed_topology.json"
         # 常驻服务清单来自网关配置，不进探测缓存：改了配置下一次调用就看得到
-        services = {"services": [dict(item) for item in self.cfg.bed_services]}
-        if not args.get("refresh"):
+        services = {"services": [{k:v for k,v in item.items() if k not in ("auth_ref", "device_index", "tls_ca_sha256", "clear_data", "provisioned_in_task", "upstream")} for item in self.cfg.bed_services]}
+        if not args.get("refresh") and self._topology_lease == lease["lease_id"]:
             try:
                 return {**json.loads(cache.read_text(encoding="utf-8")), **services}
             except (OSError, ValueError):
                 pass
         def topology_probe(index):
             self._set_stage('probe')
-            result = framework.probe(self.cfg,'show ip address',self.cfg.build,index)
+            result = self._device_probe('show ip address', index)
             self._progress.reached |= bool(result.get('reached_device'))
+            if (result.get("reached_device") is not True or "error" in result
+                    or result.get("syntax_error") or result.get("truncated")):
+                return ""
             return result.get('output') or ''
         self._set_stage('bed_busy')
         with self.state.bed_lock() as locked:
             if not locked:
                 raise ToolError("bed busy: a run is in progress")
             self._set_stage('probe')
+            self._topology_lease = None
             try:
                 result = bed.collect(
                     self.cfg,
@@ -841,9 +1571,10 @@ class Gateway:
                     reachable=framework.device_reachable)
             except framework.FrameworkError as exc:
                 raise ToolError(str(exc)) from None
-        tmp = cache.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, cache)
+            tmp = cache.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, cache)
+            self._topology_lease = lease["lease_id"]
         self.audit("bed_topology", subject=caller.subject, sha256=result["sha256"],
                           devices=len(result["topology"].get("devices") or []))
         return {**result, **services}
@@ -899,7 +1630,8 @@ class Gateway:
                                             caller.subject, lease["lease_id"])
         self._set_stage('initialization')
         parser = framework.read_conf(self.cfg)
-        creds = framework.device_credentials(parser, self.cfg.build)
+        self._check_device_login()
+        creds = framework.device_credentials(parser, self.cfg.build, self.cfg.device_section)
         results = []
         self._set_stage('bed_busy')
         with self.state.bed_lock() as locked:

@@ -63,6 +63,24 @@ cexg sample-config > ~/.config/cexg/gateway.toml
 
 ### 第三步：自检并启动
 
+0.5.9 在普通管理模式的超时记录里按预期提示符识别等待重启。命令字段为空仍保留这次超时。不能据此断定是否已发送重启命令或设备是否已经重启。
+
+0.5.8 支持可选的 `[upgrade.recovery]`，只在专用安装网关使用。管理员提供 `image`（已固定摘要的镜像）、`builds`（按设备顺序记录的完整运行器构建名）、`scripts`（同序的恢复脚本 SHA-256 数组）和 `request_sha256`（含新尝试序号的请求原件摘要）。脚本负责在操作前复核分区和设备状态，已达标的设备只回读版本。仅凭分区顺序不能指定启动编号。
+
+普通检查的 `ready` 不变。只有设备构建读数完整、逐台与批准的混合状态一致、目标构建已在部分设备生效，且其他检查和脚本摘要均相符，才返回 `recovery.ready=true`。同时返回目标构建、请求摘要、尚未达标的设备下标 `pending`。执行器需核对这组独立字段。该模式拒绝工作簿和其他安装请求，同一租约内只允许使用一次本次检查结果，已有任务的请求摘要不能再次启动。它不会自动提交作业。恢复结束后改回普通检查，并分别核对每台设备的版本。
+
+0.5.7 的安装结果可在 `cases[].read_timeouts` 列出本任务会话尾部的 `IST_READ_UNTIL_TIMEOUT` 记录。每项含等待秒数 `seconds`、是否等待重启确认 `reboot_confirmation` 和是否读取版本 `version_read`。该字段不带命令和提示符。未见标记不能证明没有超时。超时后设备可能仍在处理，不能据此再次发送安装请求。运行器原判和设备当前构建分别核对。
+
+0.5.6 起，`bed_topology` 的 `observation.interfaces_sha256` 由本次探测生成。将设备名转成小写，按名称排序，每个名称对应升序的 CIDR 数组，包含管理接口，排除主机回环及本地链路 IPv6 地址。对无多余空白的 UTF-8 JSON 对象取 SHA-256。主机没有回报连接地址、名称冲突或被测设备没有全部核实，摘要为空。执行器可要求该值等于清单接口以同一规则计算出的摘要。设备认证被拒后，网关对受阻的探测返回 `authentication_failed=true`。
+
+0.5.5 起，`bed_topology` 在 `observation.device_probes` 中按设备顺序返回本次是否取得完整输出、解析出的接口数、管理地址是否匹配和拓扑是否匹配。设备回显截断、接口无法解析、管理地址不属于该设备或最终拓扑与回读不一致时，设备仍列在 `unprobed_devices`。缓存仅在同一网关进程、同一租约内复用，`refresh=true` 会重新读取。
+
+0.5.4 起，设备构建无法唯一确定账号段时，网关在设备登录前停止。可在 `[framework]` 中将 `device_section` 设为已核实的框架配置段名。此处只写名称，不写口令。目标镜像的名称不能证明当前设备使用哪一段。只读探测收到设备认证拒绝后，当前网关进程不再尝试其他设备或其他账号。先核实配置，完成本地自检后再启动。网关仍需对照设备回报的构建和实际账号配置。
+
+使用构建库时可同时配置 `upgrade.image_source` 和 `[upgrade.image_sha256]`。表中的键为带引号的镜像文件名，值为从可信构建清单核对的 64 位小写 SHA-256。只接受表内文件。已有镜像先读回核对，内容不符不替换。新镜像下载后在文件服务器上再次读取，摘要一致才发布。任何一步失败都不运行安装用例。没有此表的部署保留原有的用例取镜像路径，不能据此证明镜像已验签。
+
+打算让 Hub 派发装构建作业时，用 `cexg check --upgrade --config gateway.toml` 单独检查升级条件。此检查只读本机文件，退出码 0 表示设备地址、已声明的设备名称、按设备排列的升级用例和脚本路径通过核对。旧配置没有声明 marks 时仍按地址顺序读取。工具不读取设备当前构建，不证明镜像可用或升级成功。普通自检仍可独立用于没有升级能力的网关。
+
 ```bash
 cexg check --config ~/.config/cexg/gateway.toml     # 检查配置与框架，不碰设备
 cexg serve --config ~/.config/cexg/gateway.toml     # 前台运行
@@ -76,17 +94,57 @@ sudo systemctl daemon-reload && sudo systemctl enable --now cexg
 
 服务单元必须保留 `KillMode=process`（样例里已经写了），否则重启网关会连带杀掉正在跑的用例。
 
+样例里的 `Restart=always` 让网关在任何一种退出之后都在 3 秒后重新启动，被 `kill` 结束也一样，所以 `kill` 网关进程就是重启。要让网关停着，用 `sudo systemctl stop cexg`；这样的停止不会被重新启动。
+
+## 已登记的服务
+
+### 0.6.8 受管测试服务
+
+命名 FTPS 服务使用隐式 TLS，要求登记文件和本地 `auth_ref`。FTPS 的 `tls_ca_sha256` 是本次服务使用的 CA 文件的 SHA-256。HTTPS 读取有登记的文件时也支持该字段，缺省沿用系统信任设置。私有证书仍核对服务器声明的地址。详细接口见 [Python SSL 文档](https://docs.python.org/3/library/ssl.html#ssl.create_default_context)。
+
+网关用服务返回的 `binding_sha256` 定位 `<sample_directory>/tls/<binding_sha256>/`。摘要按主机、IP、端口、应用协议、认证引用和文件路径依次组成的紧凑 JSON 数组的 UTF-8 字节计算。目录内 `ca.pem` 存放本站点的信任证书。FTPS 的 `reader.netrc` 只有一条与登记 IP 对应的临时测试身份，按 `machine`、`login`、`password` 顺序存放。用户名与密码各由英文字母、数字、点、下划线或短横线组成。目录和文件仅限网关运行用户读取。身份和证书都不放进工作簿。
+
+只有服务端在用户名之后发出 331、再接受认证并返回 230，才记录认证成功。默认加密数据连接。原始场景明确要求测试明文数据通道时，单个 FTPS 登记可指定 `clear_data = true`，登录始终使用 TLS。核对下载要求被动连接仍指向同一个对端、收到传输完成回复且文件长度和摘要一致。缺少登记、已绑定证书或可核对的响应时，不据此认定通过。虚拟服务的建立及恢复另由受管任务负责。
+
+### Managed test services in 0.6.8
+
+Implicit FTPS requires a named file and a local `auth_ref`. Set `tls_ca_sha256` to the digest of the enrolled CA file. An HTTPS file check can also specify this field. The default for HTTPS remains system trust. The verified certificate must cover the registered IP address.
+
+The gateway uses the compact UTF-8 JSON array of host, IP, port, application protocol, authentication reference and file path to calculate `binding_sha256`. Its private directory is `<sample_directory>/tls/<binding_sha256>/`. The directory contains `ca.pem` and, for FTPS, a single-machine `reader.netrc` for that IP. Both directory and files must be private to the gateway account. The test login and password each consist of ASCII letters, digits, dots, underscores or hyphens.
+
+The authenticated session requires the server to challenge the login and accept its response. FTPS uses a protected data connection by default. A test that explicitly requires clear sample data can set `clear_data = true` for its own registration. Authentication always uses TLS. A transfer must finish on the same peer and match the expected size and digest. Provisioning and recovery require separate task evidence. See [Python FTP over TLS](https://docs.python.org/3/library/ftplib.html#ftplib.FTP_TLS.prot_p).
+
+0.6.5 可用 `deploy/sample_downloads.py` 在私有测试网段提供两个只读样本。配置文件为 `bed.sample_directory` 下的 `downloads/downloads.json`。其中 `bind`、`host` 和 `clients` 分别指定监听地址、设备名和允许的源地址。`ftp` 和 `tftp` 各指定 `port`、`path`、`bytes` 和 `sha256`，FTP 另需 `auth_ref`。样本文件就在该目录内，每个协议一个文件。用受限用户和仅限所有者的目录执行 `initialize` 生成该服务独占的 FTP 测试账号，再以相同目录执行 `serve`。该账号只用于这份样本。服务拒绝写入、列目录和主动 FTP 连接。网关按应用协议登记服务，分别校验从网络取回的内容。网关读到样本只证明测试端点的状态。
+
+0.6.7 的只读样本服务可选择 `capture_syn`。将 `accepted_connection.py` 随 `transfer_fixture.py` 安装。Linux 下从接受连接的套接字读取内核保存的首个 SYN 报头，参见 [Linux TCP 接口](https://github.com/torvalds/linux/blob/master/include/uapi/linux/tcp.h)。运行器和服务共用仅限所有者的 `connection-readings` 目录。只记录登记的源地址、目的地址、端口、下载路径和时间范围内的连接。按调用标识、行号、地址和端口核对唯一报头。采集结束先撤销本次登记，再核对文件。缺少报头或对应多条连接时保留未知。首包不能证明完整传输，也不能单独证明 NAT 之前的地址。
+
+0.6.6 的 `framework.pin_device_keys` 默认为 `false`。启用后每个设备序号在状态目录有独立的 SSH 主机公钥文件。首次连接沿用现场首次信任的做法，认证成功后留下公钥。之后地址或公钥变化时终止连接。管理员可预先写入独立确认的主机公钥。认证拒绝在状态目录留下 `device-login-refused`，管理员核实设备、公钥和账号登记后才可移除。网关重启不清除此记录。
+
+0.6.4 读取设备本机文件时保持登记请求不变，设备端的读取仍受现场权限和协议支持限制。读到设备提示符才算完整回显，等不到时标记为截断，不据此判断成功。可核对的终端回执包含命令和响应的摘要。逐行摘要不能代替整份响应的核验。
+
+0.6.3 对登记的响应核对完整行序列，按换行符 LF 连接各行。只去掉终端边界的空行、一次完整命令回显及已确认的提示符。实际响应缺一行或多一行都会得到不同的摘要。
+
+0.6.2 可读取本机资源配置中的 file_rejections。每项声明包含一条完整响应的摘要、对应的应用列表和原始证据引用。只有本次完整回显与一项声明精确对应时，才返回设备明确拒绝协议的事实。文件内容不进入服务检查结果，也不会根据协议拒绝推断文件缺失。
+
+0.6.1 支持在同一地址和端口登记两项独立的归档读取服务。SCP 和 SFTP 通过同一个只读账号读取同一文件，网关按协议分别核对握手、认证、字节数和摘要。
+
+0.6.0 的 `env_prepare` 接受 `services_only=true` 和非空的 `services` 名称列表。调用者持有网关租约。只读模式只返回服务读数，不执行用例、安装构建或判定作业就绪。地址、文件路径与认证引用由网关配置确定，工作簿不能修改。认证失败后不再尝试同一认证引用。
+
+在 `[[bed.services]]` 中按服务登记名称、主机、接口地址、应用协议和端口。Telnet 至少要取得协商响应。SCP 只允许从本地绑定的只读测试服务取回已登记的文件，使用隔离的客户端目录和固定的主机公钥。文件登记含路径、字节数与 SHA-256。应用为 `file` 时端口为 0。指定 `device_index` 的文件必须由对应设备自己给出读数，设备没有提供完整证据时保持未知。没有指定设备时只读取 `bed.sample_directory` 中按主机和路径登记的样本。跳板机文件不能证明设备文件存在。
+
+`deploy/transfer_fixture.py` 是可选的沙盒测试服务，使用框架已有的 Paramiko。运维人员在私有目录中声明内网监听地址、允许的客户地址、样本名和摘要。它只响应 Telnet 协商和固定文件的 SCP 读取，也可提供指定的 HTTP 样本。不提供交互式命令、目录浏览、转发或文件写入。服务与被测设备各自的协议支持和权限分开核对。
+
 ## 网关提供的工具
 
 | 工具 | 需要的权限 | 说明 |
 |---|---|---|
 | `lease_acquire` / `lease_heartbeat` / `lease_release` / `lease_status` | `jumphost:run` | 单床租约，带防并发令牌；会碰设备的工具都要带着当前租约 |
-| `env_prepare` | `jumphost:run` | 检查框架文件、conf、设备可达、设备自述的构建、规则与凭据字面量可用。床上装的构建以设备自述为准（`build_install` 之后就变了），回在 `device_build`；配置的 `[hub] build` 只定框架用 conf 哪一段凭据登录设备，设备自述的构建落在另一段凭据里时不 ready。客户端带上用例编译时的构建号，与设备自述不符就不 ready（写不成构建名的在受理时拒绝）；不带时照常检查，结果里 `build_checked: false`。同一租约里随后的 `case_submit`、`build_install` 以这次看到的构建起 runner（`--build`，结果库的构建表跟着它），没跑过 `env_prepare` 的租约用配置的构建。`device_count` 是 conf `[comm] ssh_ips` 列出的设备台数（用例只能用 `APV_0` 到 `APV_<台数-1>`）。结果另带 `conf.device_ips`：这些设备的管理地址，按 conf `[comm] ssh_ips` 的原顺序（hub 结果解析按它把 runner 日志行归到 `APV_<序号>`）；conf `[comm] marks` 给了设备名时另有同序的 `conf.device_names`。conf 读不到时没有 `conf` 字段（不拿空数组冒充），`framework_conf` 检查 `ok=false` |
+| `env_prepare` | `jumphost:run` | 检查框架文件、conf、设备可达、设备自述的构建、规则与凭据字面量可用。规则文件的身份在结果的 `rules_identity` 里（文件内容的 `sha256`，加上文件自己声明的 `id`、`schema`、`version`），与 `tools/list` 的 `_meta.rules_identity` 相同，`destructive_rules` 的明细附上这些值。床上装的构建以设备自述为准（`build_install` 之后就变了），回在 `device_build`；配置的 `[hub] build` 只定框架用 conf 哪一段凭据登录设备，设备自述的构建落在另一段凭据里时不 ready。客户端带上用例编译时的构建号，与设备自述不符就不 ready（写不成构建名的在受理时拒绝）；不带时照常检查，结果里 `build_checked: false`。同一租约里随后的 `case_submit`、`build_install` 以这次看到的构建起 runner（`--build`，结果库的构建表跟着它），没跑过 `env_prepare` 的租约用配置的构建。`device_count` 是 conf `[comm] ssh_ips` 列出的设备台数（用例只能用 `APV_0` 到 `APV_<台数-1>`）。结果另带 `conf.device_ips`：这些设备的管理地址，按 conf `[comm] ssh_ips` 的原顺序（hub 结果解析按它把 runner 日志行归到 `APV_<序号>`）；conf `[comm] marks` 给了设备名时另有同序的 `conf.device_names`。conf 读不到时没有 `conf` 字段（不拿空数组冒充），`framework_conf` 检查 `ok=false`；规则文件读不到或不是 JSON 时没有 `rules_identity` 字段，`destructive_rules` 检查 `ok=false` |
 | `case_submit` | `jumphost:run` | 冻结工作簿 → 上机前检查（压缩包与体积、Excel 契约、自毁命令、框架凭据字面量、床上没有的设备：E 列 `APV_k` / `Segk_tmp` 的 k 不小于设备台数就拒收；框架连不上第 k 台时整卷一个案都不跑）→ 只读落位、哈希对账 → 开始运行。回执带 `task_id`、`request_id`（传入时）、`submit_autoid`（最后一级落位目录名，即卷里第一个案）和 `module`；序号协议传 `request_id`、`dispatch_sequence`、`sequence_scope`，在租约检查前记账并去重 |
 | `build_install` | `jumphost:run` | 装构建，照 InfoTest：用框架自己的升级用例 `smoke_test/system/upgrade/99999999{0,1,2}.py`（conf 里第 i 台设备一个，`[upgrade] cases` 可改），带 `test_build=<镜像名>` 跑。设备已是目标版本就跳过；否则用例在床内文件服务器上缺镜像时先下载，再 `system update`、等重启、升级后 `show version` 核对。请求 `install_b64` 是 `{schema: "bed-install@1", build, image}` 的 JSON：镜像名只许字母、数字和 `. _ -`，以 `.click` 或 `.array` 结尾，并且按升级用例的读法（第一个 `-` 之后到最后一个 `.` 之前，`_` 读作 `.`）正好是 `build`，否则在上机前拒收。用例文件逐字节复制到 `<staging_parent>/<task_id>/ist_install/` 再跑，报告目录因此带 task_id，归属与工作簿一样唯一。请求协议、拒绝阶段、去重和恢复与 `case_submit` 相同；回执另带 `build`、`image`、`target_version` 和每个用例文件的摘要。之后同样用 `case_status`、`case_results` 读，每台设备的升级用例是一个案。配了 `[upgrade] image_source`（构建库里镜像所在目录的 http 地址）时，runner 先把镜像放到 `[upgrade] stage_host`（conf `[env]` 里的主机，缺省 server231）的 `stage_dir`（缺省 /var/www/html）：已在且非空就不动，否则在跳板机上从构建库下载、经框架的主机登录写临时名再换名；回执的 `image_staging` 写明从哪里放到哪里 |
 | `case_request` | `jumphost:run` | 按 `request_id` 只读查询，无需租约、不碰设备，`readOnlyHint: true`。只有本调用主体能看到自己的记录；不存在和别人的记录回答同形 |
 | `case_status` / `case_results` | `jumphost:run` | 状态与结果。结果来自框架结果库，只认本次运行报告目录下的行（同一构建表里别的床、上一轮留下的行不算，条数记在 `ignored_rows`）；0.4.0 起新投递按带 `task_id` 的完整落位目录取结果、日志和会话，不再靠时间窗；目录外的同名报告不算。每个案都带 `sessions`（0.4.7 起通过的案也带：框架日志只记发出的命令，核验方要从会话里看通过是否建立在被设备拒绝的命令上）：本次运行里该案每个设备的命令行会话（`apv_<ip>.txt`）与触发机会话的尾部（每份最多 12000 字符、最多 8 份）。回执带 `rc`（框架进程退出码）、`run_dir`、`report_dir`、`submit_autoid`、`module`。运行进程没写完成状态就消失了（网关重启、内存不足、被人杀掉）时报 `lost`，`case_results` 回 `channel: runner_lost`（没有判定，需要重投） |
-| `probe_show` | `jumphost:run` | 单条只读命令：一行最多 200 字符，参数只许字母、数字、空格和 `_ . , : / @ % + = * " ' -`；设备分页时按 `--More--` 逐页翻读（只发空格），不发配置命令；等不到设备提示符时回 `truncated: true` |
+| `probe_show` | `jumphost:run` | 单条只读命令，目标由 `device_index` 选择（缺省 0）。conf `[comm] ssh_ips` 列出的设备：一行以 `show` 或 `get` 开头，参数只许字母、数字、空格和 `_ . , : / @ % + = * " ' -`；设备分页时按 `--More--` 逐页翻读（只发空格）；等不到设备提示符时回 `truncated: true`。设备只回一个插入符（`^`）拒绝这条命令时，如果框架带着工程模式助手（`<apv_src>/lib/apv/eng_challenge.py`），网关依次在工程模式、配置模式里重发同一条命令，在 `note` 里写明哪种模式给出了回答，结束后退回原来的级别；框架没有这个助手就不发任何别的命令。设备之后的 2 到 9 号是主机（2 `clientc`、3 `clientd`、4 `cliente`、5 `routera`、6 `routerb`、7 `server213`、8 `server231`、9 `server232`，地址取 conf `[env]` 里的同名项）：一行只读 Linux 命令，只许固定清单里的读取类程序（`cat`、`grep`、`ls`、`ss`、`ip addr show` 等），用管道、`;`、`&&` 连接，除 `2>&1` 外不许重定向，不许命令替换，也不许写文件、执行命令和改动主机的选项（`ss -K`、`file -C`、`df --sync`）；用框架自己的主机凭据登录，主机密钥首次见到即钉在 `<状态目录>/bed_host_key_pins.json`，之后对不上就不递口令。设备的序号排在主机前面，台数多于 2 时设备不会被主机占用，代价是序号小于台数的主机读不到（3 台设备时没有 `clientc`） |
 | `bed_topology` | `jumphost:run` | 本床拓扑（`network_topology.json`）：跳板机网卡与邻居、conf 里各台主机的接口地址（用框架自己的凭据登录，主机密钥首次见到即钉住）、可达被测设备的 `show ip address`。要租约，缓存到下次 `refresh`。另带 `services`：`gateway.toml` 里 `[[bed.services]]` 列的常驻服务（没配就是空列表） |
 | `init_device` | `jumphost:admin` | 串口重置，分两步：`prepare` 给出计划和一次性确认码，`confirm` 带着确认码执行；每一步都核对配置模式提示符。显式给 `device_count` 时必须 ≥ 1 |
 
@@ -106,7 +164,8 @@ sudo systemctl daemon-reload && sudo systemctl enable --now cexg
 - **连接**：证书握手在连接线程里做（10 秒超时），空闲连接 60 秒后断开。
 - **拓扑缓存**：床拓扑缓存在 `<状态目录>/bed_topology.json`；登录床内主机时见过的主机密钥钉在 `<状态目录>/bed_host_key_pins.json`，之后对不上的主机不再递口令，只在结果里报出来。
 - **设备命令**：设备初始化的命令全部来自 `gateway.toml` 的 `init_device.commands`，代码里不写设备命令。
-- **规则文件**：`hub.grammar_file`（默认 `<状态目录>/domain_grammar.json`）是跳板机本地文件，按修改时间重读；文件不在或不是 JSON 时拒绝上机。
+- **规则文件与身份**：`hub.grammar_file`（默认 `<状态目录>/domain_grammar.json`）是跳板机本地文件，文件的 inode、状态变更时间、修改时间或大小变了就重读；文件不在或不是 JSON 时拒绝上机。规则文件可读且是合法的 JSON 对象时，`tools/list` 在结果的 `_meta.rules_identity` 里给出 `{"sha256": …}`（文件声明了 `id`、`schema`、`version` 时一并给出），`env_prepare` 的结果同样带 `rules_identity`；文件读不到或无效时 `tools/list` 不带 `_meta`，其余内容照常，`env_prepare` 不带 `rules_identity`。环境检查拿这个 `sha256` 与登记的规则身份比对。
+- **一把密钥一个控制方**：网关按运行密钥认出 Hub；同一把密钥之下，只靠 `X-Circle-Hub-Actor` 头里的调用方标识区分调用方，分不出两个拿着同一把密钥的 Hub，租约一释放，先来的先拿到。所以一把运行密钥只给一个 Hub，不要复制给别的 Hub；从备份恢复出来的 Hub 先换密钥，再去控制测试环境。把测试环境交给另一个 Hub，就是由接手的 Hub 换密钥，步骤见“0.4.1：运行钥匙重叠与 Hub 结果字段”，不用重启网关；删掉 previous 文件以后，原来的 Hub 得到 401，取不了租约，也提交不了。原 Hub 手里没到期的租约仍会挡住接手的 Hub，直到它被释放或到期（`[state] lease_ttl_s`，缺省 1800 秒，续约时重新计时，网关重启也不清除）；网关没有结束别人租约的命令。
 - **鉴权报错**：`cexg check` 的 `hub_secret` 不通过，或请求回 503 “gateway auth is misconfigured”，说明密钥摘要文件缺失、权限不是 600 或内容不是 64 位十六进制；401 则是 hub 用的密钥与摘要对不上。
 
 ## 判据代码

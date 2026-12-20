@@ -1,5 +1,6 @@
 """Synthetic terminal protocol checks; no SSH client or real device is used."""
 import re
+import time
 import pytest
 from gateway.agent import jumphost_agent as agent
 
@@ -183,10 +184,10 @@ def test_public_probe_boundary_excludes_raw_bytes_text_and_unreviewed_metadata(t
            'raw_output_encoding':'utf-8-replace','raw_output_sha256':'private-hash',
            'raw_reference':'private-reference','reached_device':True}
     scope = {'read_conf':lambda cfg: None,'device_ips':lambda parser: ['192.0.2.70'],
-             'device_credentials':lambda parser, build: {'user':'synthetic','passwd':'synthetic'},
+             'device_credentials':lambda parser, build, explicit: {'user':'synthetic','passwd':'synthetic'},
              'agent_call':lambda *args, **kw: raw,'scrub_text':scrub,'FrameworkError':RuntimeError}
     exec(compile(isolated, str(source), 'exec'), scope)
-    reply = scope['probe'](types.SimpleNamespace(state_dir=tmp_path), 'show version', 'synthetic', 0)
+    reply = scope['probe'](types.SimpleNamespace(state_dir=tmp_path, device_section="", apv_src=tmp_path), 'show version', 'synthetic', 0)
     assert reply == {'command':'show version','output':'password=***','reached_device':True}
     assert scrubbed == ['show version', secret]
     assert raw['output'] == secret
@@ -292,21 +293,21 @@ def test_public_probe_scrubs_secret_exception_and_all_text_fields(tmp_path):
         seen.append(text)
         return text.replace(secret, 'password=***')
     scope = {'read_conf':lambda cfg: None,'device_ips':lambda parser: ['192.0.2.70'],
-             'device_credentials':lambda parser, build: {'user':'synthetic','passwd':'synthetic'},
+             'device_credentials':lambda parser, build, explicit: {'user':'synthetic','passwd':'synthetic'},
              'agent_call':lambda *args, **kw: reply,'scrub_text':scrub,'FrameworkError':RuntimeError}
     exec(compile(isolated, str(source), 'exec'), scope)
-    public = scope['probe'](types.SimpleNamespace(state_dir=tmp_path), 'show version', 'synthetic', 0)
+    public = scope['probe'](types.SimpleNamespace(state_dir=tmp_path, device_section="", apv_src=tmp_path), 'show version', 'synthetic', 0)
     assert public['error'] == 'RuntimeError: password=***'
     assert public['note'] == public['output'] == public['stderr'] == 'password=***'
     assert set(public) == {'command','output','error','note','stderr','reached_device'}
     assert seen == ['show version', secret, secret, 'RuntimeError: ' + secret, secret]
     # A malformed flag must not disclose its string or be coerced into a confirmed login.
     reply['reached_device'] = secret
-    invalid = scope['probe'](types.SimpleNamespace(state_dir=tmp_path), 'show version', 'synthetic', 0)
+    invalid = scope['probe'](types.SimpleNamespace(state_dir=tmp_path, device_section="", apv_src=tmp_path), 'show version', 'synthetic', 0)
     assert invalid == {'error':'agent returned malformed probe fields','reached_device':False}
     reply.clear()
     reply['raw_output_base64'] = 'opaque-private'
-    assert scope['probe'](types.SimpleNamespace(state_dir=tmp_path), 'show version', 'synthetic', 0) == invalid
+    assert scope['probe'](types.SimpleNamespace(state_dir=tmp_path, device_section="", apv_src=tmp_path), 'show version', 'synthetic', 0) == invalid
 
 
 # The pager prompt as the gateway recorded the device drawing it: newline, blank, --More--, blank.
@@ -433,3 +434,76 @@ def test_a_rejected_no_page_and_a_syntax_error_in_the_command_keep_the_note(monk
     reply, channel = run_probe(monkeypatch, {'no page': [b'no page\r\n^\r\nSYNTH#'], 'show nothing': [b'show nothing\r\n   ^\r\nSYNTH#']},
                                command='show nothing')
     assert reply['syntax_error'] is True and 'paging not switched off' in reply['note']
+
+
+def test_read_until_prompt_cost_grows_in_proportion_to_the_output(monkeypatch):
+    # A quadratic scan of the received text is caught by how the cost grows between two sizes, not by an absolute
+    # time that measures the machine as much as the code: with eight times the output a linear read costs about
+    # eight times as much and a quadratic one about sixty-four times. Thread CPU time, the smallest of three
+    # interleaved runs, and a bound of twice the size factor.
+    chunk = (b'0123456789abcdef' * 3 + b'0123456789abcd\r\n') * 1024  # 64 B * 1024 = 65536 B
+    assert len(chunk) == 65536
+    clock = Clock()
+    monkeypatch.setattr(agent.time, 'monotonic', clock.tick)
+    monkeypatch.setattr(agent.time, 'sleep', clock.sleep)
+    prompt = re.compile(r'(?:^|[\r\n])SYNTH#[ \t]*$')
+
+    def cpu_seconds(chunk_count):
+        channel = Channel([chunk] * chunk_count + [b'SYNTH#'])
+        started = time.thread_time()
+        out, complete = agent.read_until_prompt(channel, prompt, 5, quiet=0.05)
+        used = time.thread_time() - started
+        assert complete is True and out == chunk.decode('ascii') * chunk_count + 'SYNTH#'
+        return used
+
+    small, factor = 64, 8  # 4 MiB and 32 MiB
+    cpu_seconds(small), cpu_seconds(small * factor)  # warm-up pair
+    smallest = largest = None
+    for _ in range(3):
+        a, b = cpu_seconds(small), cpu_seconds(small * factor)
+        smallest = a if smallest is None else min(smallest, a)
+        largest = b if largest is None else min(largest, b)
+    if largest >= 0.025:  # below this the cost is within timer noise and the ratio says nothing
+        assert largest / smallest <= 2 * factor, f'{largest / smallest:.1f}x the cost for {factor}x the output'
+
+
+def test_pager_erase_compatibility_across_tail_boundaries(monkeypatch):
+    large_a = (b'alpha-line-payload-0123456789\r\n' * 700)  # > 21 KiB (> _TAIL_COMPACT)
+    large_b = (b'bravo-line-payload-0123456789\r\n' * 700)  # > 21 KiB
+    erase_block = b'\b' * 10 + b' ' * 10 + b'\b' * 10
+    erase_rep = b'\b \b' * 10
+
+    # Pager split across chunks after tail compaction, then second large page + pager
+    ch_a = Channel(
+        [large_a, b' --Mo', b're-- '],
+        [
+            [erase_block[:9], erase_block[9:] + large_b + b' --More-- '],
+            [erase_rep[:6], erase_rep[6:] + b'final-line\r\nSYNTH#'],
+        ],
+    )
+    out_a, complete_a, raw_a = read(monkeypatch, ch_a)
+    assert complete_a is True
+    assert ch_a.sent == [' ', ' ']
+    assert out_a == large_a.decode() + large_b.decode() + 'final-line\r\nSYNTH#'
+    assert raw_a.count('--More--') == 2
+    assert erase_block.decode() in raw_a and erase_rep.decode() in raw_a
+
+    # Pager marker itself starts right inside the chunk that triggers compaction
+    ch_b = Channel(
+        [large_a + b' --Mo', b're-- '],
+        [[erase_block + b'after-boundary\r\nSYNTH#']],
+    )
+    out_b, complete_b, raw_b = read(monkeypatch, ch_b)
+    assert complete_b is True
+    assert ch_b.sent == [' ']
+    assert out_b == large_a.decode() + 'after-boundary\r\nSYNTH#'
+    assert '--More--' in raw_b
+
+
+def test_long_unbroken_line_does_not_falsely_match_prompt_or_pager(monkeypatch):
+    long_prefix = b'x' * 20000
+    ch = Channel([long_prefix + b'SYNTH#', b' --More--', b'\r\nSYNTH#'])
+    out, complete, raw = read(monkeypatch, ch)
+    assert complete is True
+    assert ch.sent == []
+    assert out == raw == (long_prefix + b'SYNTH# --More--\r\nSYNTH#').decode()

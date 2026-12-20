@@ -64,6 +64,22 @@ CREATE TABLE IF NOT EXISTS tasks (
     deliver_epoch REAL NOT NULL,
     created_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS managed_execution (
+    task_id TEXT PRIMARY KEY,
+    request_id TEXT UNIQUE NOT NULL,
+    workbook TEXT NOT NULL,
+    contract TEXT NOT NULL,
+    requirements TEXT NOT NULL,
+    started INTEGER NOT NULL DEFAULT 0,
+    receipt TEXT
+);
+CREATE TABLE IF NOT EXISTS managed_steps (
+    task_id TEXT NOT NULL,
+    physical_row INTEGER NOT NULL,
+    phase TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    PRIMARY KEY(task_id,physical_row,phase)
+);
 CREATE TABLE IF NOT EXISTS init_challenges (
     code_hash  TEXT PRIMARY KEY,
     holder     TEXT NOT NULL,
@@ -461,6 +477,9 @@ class StateStore:
     def record_task(self, **fields: Any) -> None:
         fields = dict(fields)
         request_id = fields.get("request_id")
+        execution = fields.pop('managed_execution', None)
+        if execution is not None and not request_id:
+            raise JournalError('managed execution requires a journalled request')
         snapshot = json.dumps(fields)
         fields["case_ids"] = json.dumps(fields["case_ids"])
         columns = ", ".join(fields)
@@ -468,10 +487,90 @@ class StateStore:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(f"INSERT INTO tasks({columns}) VALUES ({', '.join('?' * len(fields))})",
                          tuple(fields.values()))
+            if execution is not None:
+                conn.execute("INSERT INTO managed_execution(task_id,request_id,workbook,contract,requirements) "
+                             "VALUES (?,?,?,?,?)", (fields["task_id"], request_id, fields["xlsx_sha256"],
+                                                    execution["contract"], json.dumps(execution["requirements"])))
             conn.commit()
         # Launch occurs only after both commits. A crash in between has not launched.
         if request_id:
             self.update_request(request_id, state='starting', task_id=fields['task_id'], task_snapshot=snapshot)
+
+    def has_task_digest(self, module: str, digest: str) -> bool:
+        with self._conn() as conn:
+            return conn.execute("SELECT 1 FROM tasks WHERE module=? AND xlsx_sha256=? LIMIT 1",
+                                (module, digest)).fetchone() is not None
+
+    def managed_execution(self, task_id: str):
+        """Resolve only through the immutable task. Neither a result nor a directory supplies its own binding."""
+        with self._conn() as conn:
+            row = conn.execute("SELECT m.*, t.staging_dir FROM managed_execution m JOIN tasks t USING(task_id) "
+                               "WHERE m.task_id=? AND t.request_id=m.request_id AND t.xlsx_sha256=m.workbook",
+                               (task_id,)).fetchone()
+            if row is None:
+                return None
+            steps = conn.execute("SELECT physical_row,phase,digest FROM managed_steps WHERE task_id=? "
+                                 "ORDER BY rowid", (task_id,)).fetchall()
+        return {**dict(row), 'requirements':json.loads(row['requirements']),
+                'steps':[(s[0],s[1],s[2]) for s in steps]}
+
+    def _live_execution(self, conn, task_id):
+        current = self._current(conn)
+        if current is None:
+            return False
+        return conn.execute(
+            "SELECT 1 FROM tasks t JOIN managed_execution m USING(task_id) "
+            "WHERE t.task_id=? AND t.lease_id=? AND t.token=? AND t.holder=? "
+            "AND t.request_id=m.request_id AND t.xlsx_sha256=m.workbook AND m.receipt IS NULL",
+            (task_id, current['lease_id'], current['token'], current['holder'])).fetchone() is not None
+
+    def managed_active(self, task_id):
+        with self._conn() as conn:
+            return self._live_execution(conn, task_id)
+
+    def begin_managed(self, task_id, contract, workbook, directory):
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not self._live_execution(conn, task_id):
+                raise JournalError("managed task lease is not active")
+            claimed = conn.execute(
+                "UPDATE managed_execution SET started=1 WHERE task_id=? AND contract=? AND workbook=? AND started=0 "
+                "AND EXISTS (SELECT 1 FROM tasks t WHERE t.task_id=? AND t.staging_dir=?)",
+                (task_id, contract, workbook, task_id, str(directory)))
+            if claimed.rowcount != 1:
+                raise JournalError("managed task is not available")
+            conn.commit()
+
+    def record_managed_step(self, task_id, row, phase, digest):
+        # An interrupted lease may still leave evidence of a step that was already sent.
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            stored = conn.execute(
+                "INSERT INTO managed_steps(task_id,physical_row,phase,digest) "
+                "SELECT task_id,?,?,? FROM managed_execution WHERE task_id=? AND started=1 AND receipt IS NULL",
+                (row, phase, digest, task_id))
+            conn.commit()
+            return stored.rowcount == 1
+
+    def finish_managed(self, task_id, digest):
+        with self._conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not self._live_execution(conn, task_id):
+                return False
+            job = conn.execute("SELECT requirements FROM managed_execution WHERE task_id=? AND started=1",
+                               (task_id,)).fetchone()
+            if not job:
+                return False
+            expected = [(row['row'], phase) for row in sorted(
+                (s for group in json.loads(job[0]).values() for s in group), key=lambda s:s['row'])
+                for phase in ('started', 'sent', 'restored')]
+            actual = conn.execute("SELECT physical_row,phase FROM managed_steps WHERE task_id=? ORDER BY rowid",
+                                  (task_id,)).fetchall()
+            if not expected or expected != [tuple(r) for r in actual]:
+                return False
+            conn.execute("UPDATE managed_execution SET receipt=? WHERE task_id=?", (digest, task_id))
+            conn.commit()
+            return True
 
     def protected_request_tasks(self):
         with self._request_conn() as conn:
@@ -506,7 +605,10 @@ class StateStore:
 
     def delete_tasks(self, task_ids: list[str]) -> None:
         with self._conn() as conn:
-            conn.executemany("DELETE FROM tasks WHERE task_id=?", [(t,) for t in task_ids])
+            conn.execute("BEGIN IMMEDIATE")
+            for table in ("managed_steps", "managed_execution", "tasks"):
+                conn.executemany("DELETE FROM " + table + " WHERE task_id=?", [(t,) for t in task_ids])
+            conn.commit()
 
     def next_delivery(self, module: str, autoid: str, after_epoch: float) -> float | None:
         """同一落位目录（module + autoid）在 after_epoch 之后的下一次投递时刻；没有就是 None。"""

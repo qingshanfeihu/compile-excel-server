@@ -98,21 +98,25 @@ def credential_sections(parser: configparser.ConfigParser, build: str) -> list[s
         s for s in parser.sections() if s not in ("comm", "other", "env")]
 
 
-def device_credentials(parser: configparser.ConfigParser, build: str) -> dict[str, str]:
-    """按构建名选设备段（与 InfoTest _parse_device_conn 同一规则），取 user/passwd/hostname。"""
+def device_section(parser: configparser.ConfigParser, build: str, explicit: str = "") -> str:
+    """A configured binding or the unique section, never the first of several accounts."""
+    if explicit:
+        if explicit in ("comm", "other", "env") or not parser.has_section(explicit):
+            raise FrameworkError("framework.device_section does not name a device section in the conf")
+        return explicit
     sections = credential_sections(parser, build)
-    found: dict[str, str] = {}
-    for name in sections:
-        user = parser.get(name, "user", fallback="")
-        passwd = parser.get(name, "passwd", fallback="") or parser.get(name, "password",
-                                                                          fallback="")
-        if user and passwd:
-            found = {"user": user, "passwd": passwd,
-                     "hostname": parser.get(name, "hostname", fallback="")}
-            break
-    if not found:
+    if len(sections) != 1:
+        raise FrameworkError("the build does not uniquely select a device account; set framework.device_section")
+    return sections[0]
+
+
+def device_credentials(parser: configparser.ConfigParser, build: str, explicit: str = "") -> dict[str, str]:
+    name = device_section(parser, build, explicit)
+    user = parser.get(name, "user", fallback="")
+    passwd = parser.get(name, "passwd", fallback="") or parser.get(name, "password", fallback="")
+    if not user or not passwd:
         raise FrameworkError("device credentials not found in the framework conf")
-    return found
+    return {"user": user, "passwd": passwd, "hostname": parser.get(name, "hostname", fallback="")}
 
 
 def conf_secrets(cfg: GatewayConfig) -> set[str]:
@@ -248,6 +252,49 @@ def install_dir(cfg: GatewayConfig, task_id: str) -> Path:
     return cfg.staging_parent / safe(task_id, "task_id") / INSTALL_DIR
 
 
+def upgrade_inventory(cfg: GatewayConfig) -> tuple[list[tuple[str, Path]], list[dict[str, Any]]]:
+    """Check the actual positional mapping without opening sessions, staging a task or calling a device."""
+    conf = read_conf(cfg)
+    addresses = device_ips(conf)
+    names = device_names(conf)
+    count = len(addresses)
+    selected = cfg.upgrade_cases[:count]
+    checks: list[dict[str, Any]] = []
+
+    def record(name: str, ok: bool, detail: str) -> None:
+        checks.append({"check": name, "ok": ok, **({} if ok else {"error": detail})})
+
+    try:
+        device_credentials(conf, cfg.build, cfg.device_section)
+    except FrameworkError as exc:
+        record("device_section", False, str(exc))
+    else:
+        record("device_section", True, "")
+
+    raw = conf.get("comm", "ssh_ips", fallback="")
+    record("device_addresses", count > 0 and len(raw.split(",")) == count == len(set(addresses)),
+           "upgrade needs a distinct, nonempty address for each device")
+    if conf.has_option("comm", "marks"):
+        tail = conf.get("comm", "marks").split("%%", 1)[-1]
+        record("device_names", len(tail.split(",")) == len(names) == count == len(set(names)),
+               f"the conf has {count} address(es) and {len(names)} device name(s); marks must name each device once, in order")
+    record("upgrade_cases", len(selected) == count == len(set(selected)),
+           f"the conf lists {count} device(s); declare a distinct upgrade case for each device")
+    try:
+        cases = upgrade_case_files(cfg, count)
+    except FrameworkError as exc:
+        record("upgrade_files", False, str(exc))
+        cases = []
+    else:
+        record("upgrade_files", True, "")
+    if cfg.recovery:
+        import hashlib
+        actual = tuple(hashlib.sha256(path.read_bytes()).hexdigest() for _, path in cases)
+        record("recovery_scripts", len(names) == count and actual == cfg.recovery.scripts,
+               "recovery requires named devices and matching scripts in device order")
+    return cases, checks
+
+
 def upgrade_case_files(cfg: GatewayConfig, count: int) -> list[tuple[str, Path]]:
     """The framework's upgrade case of each of the first `count` conf devices, as declared in the gateway config."""
     if count < 1 or count > len(cfg.upgrade_cases):
@@ -270,6 +317,8 @@ def stage_install(cfg: GatewayConfig, task_id: str, data: bytes, expected_sha256
     stg = install_dir(cfg, task_id)
     stg.mkdir(parents=True, exist_ok=True)
     copied = [(stg / INSTALL_REQUEST, data)] + [(stg / source.name, source.read_bytes()) for _, source in cases]
+    if cfg.recovery and tuple(hashlib.sha256(content).hexdigest() for _, content in copied[1:]) != cfg.recovery.scripts:
+        raise FrameworkError("the recovery scripts changed after the inventory check")
     for target, content in copied:
         tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
         with open(tmp, "wb") as stream:
@@ -324,12 +373,16 @@ def launch_run(cfg: GatewayConfig, task_id: str, module: str, autoid: str, build
 def stage_request(cfg: GatewayConfig, image: str) -> dict[str, Any] | None:
     """The agent request that puts the image on the bed's file server before the upgrade cases look for it, or None when
     the gateway declares no build repository (the cases then download from InfoTest's own image mirror only)."""
+    expected = cfg.upgrade_image_sha256.get(image)
+    if cfg.upgrade_image_sha256 and not expected:
+        raise FrameworkError("the selected image has no registered SHA-256")
     if not cfg.upgrade_image_source:
         return None
     ip = read_conf(cfg).get("env", cfg.upgrade_stage_host, fallback="").split(",")[0].strip()
     if not re.match(r"^[0-9a-fA-F.:]{3,45}$", ip):
         raise FrameworkError(f"the framework conf [env] has no address for the image host {cfg.upgrade_stage_host}")
     return {"op": "stage_image", "apv_src": str(cfg.apv_src), "host": cfg.upgrade_stage_host, "ip": ip,
+            **({"expected_sha256": expected} if expected else {}),
             "dir": cfg.upgrade_stage_dir, "image": image, "source": cfg.upgrade_image_source,
             "pins": str(cfg.state_dir / "bed_host_key_pins.json")}
 
@@ -346,9 +399,12 @@ def launch_install(cfg: GatewayConfig, task_id: str, cases: list[tuple[str, Path
         request = task_paths(cfg, task_id)["stage"]
         _write_json(request, stage)
         q = shlex.quote
-        # The agent's one-line JSON answer lands in the task log; the cases run either way and report a missing image.
-        before = [f"IST_APV_SRC={q(str(cfg.apv_src))} {q(str(cfg.py38))} {q(str(AGENT))} < {q(str(request))} "
-                  f">> {q(str(task_paths(cfg, task_id)['log']))} 2>&1 || true"]
+        # A pinned build must pass staging before pytest can run. Preserve the task's final status on failure.
+        digest = stage.get("expected_sha256")
+        verify = f" --image-sha256 {q(digest)}" if digest else ""
+        gate = "&&" if digest else "|| true"
+        before = [f"IST_APV_SRC={q(str(cfg.apv_src))} {q(str(cfg.py38))} {q(str(AGENT))}{verify} < {q(str(request))} "
+                  f">> {q(str(task_paths(cfg, task_id)['log']))} 2>&1 {gate}"]
     _launch(cfg, task_id, [stg / source.name for _, source in cases], build, bed_lock_fd, {"test_build": image}, before)
 
 
@@ -522,6 +578,31 @@ SESSION_MAX_FILES = 8
 SESSION_MAX_CHARS = 12000
 
 
+# The framework writes one structured marker with Python repr fields on a read deadline.
+# Do not export the command or prompt. Either may carry private data.
+_REPR_STRING = r"""(?:'(?:[^'\\\r\n]|\\.)*'|"(?:[^"\\\r\n]|\\.)*")"""
+_READ_TIMEOUT = re.compile(
+    rf"\[IST_READ_UNTIL_TIMEOUT\] expected=(?P<expected>{_REPR_STRING}) "
+    rf"timeout=(?P<seconds>\d+(?:\.\d+)?) cmd=(?P<command>{_REPR_STRING}|None)")
+
+
+def install_read_timeouts(sessions: dict[str, str]) -> list[dict[str, Any]]:
+    """Observations from the task's own session tails. They are never installation verdicts."""
+    events = []
+    for text in sessions.values():
+        for line in text.splitlines():
+            match = _READ_TIMEOUT.fullmatch(line)
+            if not match:
+                continue
+            events.append({
+                "seconds": float(match["seconds"]),
+                # The enable-mode transport records an empty cmd. The expected prompt identifies this wait.
+                "reboot_confirmation": match["expected"] == "'Rebooting'",
+                "version_read": match["command"] == "'show version'",
+            })
+    return events
+
+
 def case_sessions(base: Path, case_id: str, max_files: int = SESSION_MAX_FILES,
                   max_chars: int = SESSION_MAX_CHARS) -> dict[str, str]:
     """The session dumps of this case in this run: name -> its last max_chars characters.
@@ -609,22 +690,87 @@ def bed_hosts(cfg: GatewayConfig, hosts: dict[str, str]) -> dict[str, Any]:
     return out.get("hosts") or {}
 
 
+def _file_frame(command: str, reply: dict[str, Any]) -> dict[str, Any] | None:
+    """Accept a complete byte frame only. Terminal text is not a file digest."""
+    import base64
+    import hashlib
+    match = re.fullmatch(r'curl "file://(/[A-Za-z0-9_./-]+)"', command)
+    if (not match or reply.get("command") != command or not reply.get("reached_device") or
+            any(reply.get(k) for k in ("error", "truncated", "syntax_error", "authentication_failed"))):
+        return None
+    try:
+        raw = base64.b64decode(reply["raw_output_base64"], validate=True)
+    except (KeyError, TypeError, ValueError):
+        return None
+    # Only a payload with an unambiguous boundary can be compared. Discard terminal
+    # translations instead of reconstructing missing bytes or trimming whitespace.
+    frame = re.fullmatch(re.escape(command.encode("ascii")) + rb"\r?\n([^\x00\r\x1b]+?)\r\n[A-Za-z0-9_.-]+#[ \t]*", raw)
+    if not frame or frame[1].startswith(b"curl: ("):
+        return None
+    return {"path": match[1], "bytes": len(frame[1]), "sha256": hashlib.sha256(frame[1]).hexdigest()}
+
+
+# The bed hosts a probe_show can read, by the device_index that follows the devices. The names are the keys of
+# the framework conf's [env] section.
+HOST_PROBE_MAP: dict[int, str] = {
+    2: "clientc",
+    3: "clientd",
+    4: "cliente",
+    5: "routera",
+    6: "routerb",
+    7: "server213",
+    8: "server231",
+    9: "server232",
+}
+
+
+def host_probe(cfg: GatewayConfig, command: str, device_index: int) -> dict[str, Any]:
+    """Run one read-only Linux line on a bed host through the agent, with the host key pinned.
+
+    The caller has already checked the line against its read-only allow-list; the agent logs in with the
+    framework's own host credentials and never sends them anywhere else."""
+    host_key = HOST_PROBE_MAP.get(device_index)
+    if host_key is None:
+        raise FrameworkError(f"device_index {device_index} is not a bed host")
+    parser = read_conf(cfg)
+    if not parser.has_option("env", host_key):
+        raise FrameworkError(f"host {host_key} (device_index {device_index}) is not in framework conf [env]")
+    ip = parser.get("env", host_key).strip()
+    reply = agent_call(cfg, {"op": "host_probe", "host": host_key, "ip": ip, "command": command,
+                             "apv_src": str(cfg.apv_src),
+                             "pins": str(cfg.state_dir / "bed_host_key_pins.json")}, timeout=60)
+    text_fields = ("command", "host", "output", "note", "error", "stderr")
+    flag_fields = ("reached_device", "truncated")
+    valid = isinstance(reply, dict) and ('output' in reply or 'error' in reply) and all(
+        key not in reply or isinstance(reply[key], str) for key in text_fields
+    ) and all(key not in reply or isinstance(reply[key], bool) for key in flag_fields)
+    if not valid:
+        return {"error": "agent returned malformed host probe fields", "reached_device": False}
+    result = {key: scrub_text(reply[key]) for key in text_fields if key in reply}
+    result.update({key: reply[key] for key in flag_fields if key in reply})
+    result["reached_device"] = result.get("reached_device") is True
+    return result
+
+
 def probe(cfg: GatewayConfig, command: str, build: str, device_index: int) -> dict[str, Any]:
     parser = read_conf(cfg)
     ips = device_ips(parser)
     if not 0 <= device_index < len(ips):
         raise FrameworkError(f"device_index {device_index} is not in the framework conf")
-    creds = device_credentials(parser, build)
+    creds = device_credentials(parser, build, cfg.device_section)
     # Preserve the device fact even if the proxy loses its JSON reply after login.
     import uuid
     marker = cfg.state_dir / ('probe-' + uuid.uuid4().hex + '.login')
+    trust = ({"device_key":str(cfg.state_dir / ("seat-%d.known_hosts" % device_index))}
+             if getattr(cfg, 'pin_device_keys', False) else {})
     try:
         reply = agent_call(cfg, {"op": "probe", "ip": ips[device_index], "user": creds["user"],
                                  "passwd": creds["passwd"], "command": command,
-                                 "login_marker": str(marker)}, timeout=90)
+                                 "apv_src": str(cfg.apv_src),
+                                 "login_marker": str(marker), **trust}, timeout=90)
         # Raw terminal captures are internal: an opaque encoding bypasses text scrubbing.
         text_fields = ("command", "output", "note", "error", "stderr")
-        flag_fields = ("reached_device", "syntax_error", "truncated")
+        flag_fields = ("reached_device", "syntax_error", "truncated", "authentication_failed")
         valid = isinstance(reply, dict) and ('output' in reply or 'error' in reply) and all(
             key not in reply or isinstance(reply[key], str) for key in text_fields
         ) and all(key not in reply or isinstance(reply[key], bool) for key in flag_fields)
@@ -633,6 +779,19 @@ def probe(cfg: GatewayConfig, command: str, build: str, device_index: int) -> di
         else:
             result = {key: scrub_text(reply[key]) for key in text_fields if key in reply}
             result.update({key: reply[key] for key in flag_fields if key in reply})
+            if command.startswith('curl "file://'):
+                result.pop("output", None)
+                checksum = reply.get("response_sha256")
+                if (reply.get("command") == command and isinstance(checksum, str) and
+                        re.fullmatch("[0-9a-f]{64}", checksum)):
+                    result["response_sha256"] = checksum
+                    lines = reply.get("response_lines")
+                    if (isinstance(lines, list) and lines and
+                            all(isinstance(x, str) and re.fullmatch("[0-9a-f]{64}", x) for x in lines)):
+                        result["response_lines"] = lines
+                observation = _file_frame(command, reply)
+                if observation:
+                    result["file_observation"] = observation
         result['reached_device'] = result.get('reached_device') is True or marker.exists()
     finally:
         marker.unlink(missing_ok=True)

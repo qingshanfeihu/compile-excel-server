@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import socket
 import ssl
@@ -11,6 +12,8 @@ import time
 import urllib.request
 
 import pytest
+
+from conftest import RUN_TOKEN
 
 from gateway import service
 
@@ -81,6 +84,21 @@ def test_bad_content_length_gets_400_not_a_dropped_connection(fake_env, monkeypa
                           f"Content-Length: {length}\r\n\r\n").encode())
             reply = sock.recv(4096).decode("latin-1")
         assert reply.split("\r\n", 1)[0].endswith(" 400 Bad Request"), reply
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_a_request_body_larger_than_64_mib_is_answered(fake_env, monkeypatch):
+    # A workbook of 100 MiB arrives base64-coded as about 133 MiB of one JSON request.
+    httpd = _serve(fake_env["gateway"], monkeypatch)
+    try:
+        body = b'{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}' + b" " * (65 * 1024 * 1024)
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{httpd.server_address[1]}/mcp", data=body,
+            headers={"Authorization": f"Bearer {RUN_TOKEN}", "Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=60) as reply:
+            assert reply.status == 200 and json.loads(reply.read())["result"]["tools"]
     finally:
         httpd.shutdown()
         httpd.server_close()
