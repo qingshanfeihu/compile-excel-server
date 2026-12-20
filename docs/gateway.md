@@ -165,7 +165,7 @@ The authenticated session requires the server to challenge the login and accept 
 - **拓扑缓存**：床拓扑缓存在 `<状态目录>/bed_topology.json`；登录床内主机时见过的主机密钥钉在 `<状态目录>/bed_host_key_pins.json`，之后对不上的主机不再递口令，只在结果里报出来。
 - **设备命令**：设备初始化的命令全部来自 `gateway.toml` 的 `init_device.commands`，代码里不写设备命令。
 - **规则文件与身份**：`hub.grammar_file`（默认 `<状态目录>/domain_grammar.json`）是跳板机本地文件，文件的 inode、状态变更时间、修改时间或大小变了就重读；文件不在或不是 JSON 时拒绝上机。规则文件可读且是合法的 JSON 对象时，`tools/list` 在结果的 `_meta.rules_identity` 里给出 `{"sha256": …}`（文件声明了 `id`、`schema`、`version` 时一并给出），`env_prepare` 的结果同样带 `rules_identity`；文件读不到或无效时 `tools/list` 不带 `_meta`，其余内容照常，`env_prepare` 不带 `rules_identity`。环境检查拿这个 `sha256` 与登记的规则身份比对。
-- **一把密钥一个控制方**：网关按运行密钥认出 Hub；同一把密钥之下，只靠 `X-Circle-Hub-Actor` 头里的调用方标识区分调用方。两个 Hub 拿着同一把密钥时，网关能在租约有效期内拒绝另一个调用方，却分不出两个 Hub，租约一释放或到期，先来的先拿到。所以一把运行密钥只给一个 Hub：不要把它复制给别的 Hub，从备份恢复出来的 Hub 要先换密钥，再去控制测试环境。把测试环境交给另一个 Hub 就是换密钥，步骤见“0.4.1：运行钥匙重叠与 Hub 结果字段”，网关不用重启；换上新摘要并删掉 previous 文件以后，原来的 Hub 再连网关得到 401，取不了租约，也提交不了。已知限制：原 Hub 手里没到期的租约会挡住接手的 Hub，直到它被释放或到期（`[state] lease_ttl_s`，缺省 1800 秒，续约时重新计时，网关重启也不清除）；网关没有结束别人租约的命令。
+- **一把密钥一个控制方**：网关按运行密钥认出 Hub；同一把密钥之下，只靠 `X-Circle-Hub-Actor` 头里的调用方标识区分调用方，分不出两个拿着同一把密钥的 Hub，租约一释放，先来的先拿到。所以一把运行密钥只给一个 Hub，不要复制给别的 Hub；从备份恢复出来的 Hub 先换密钥，再去控制测试环境。把测试环境交给另一个 Hub，就是由接手的 Hub 换密钥，步骤见“0.4.1：运行钥匙重叠与 Hub 结果字段”，不用重启网关；删掉 previous 文件以后，原来的 Hub 得到 401，取不了租约，也提交不了。原 Hub 手里没到期的租约仍会挡住接手的 Hub，直到它被释放或到期（`[state] lease_ttl_s`，缺省 1800 秒，续约时重新计时，网关重启也不清除）；网关没有结束别人租约的命令。
 - **鉴权报错**：`cexg check` 的 `hub_secret` 不通过，或请求回 503 “gateway auth is misconfigured”，说明密钥摘要文件缺失、权限不是 600 或内容不是 64 位十六进制；401 则是 hub 用的密钥与摘要对不上。
 
 ## 判据代码
