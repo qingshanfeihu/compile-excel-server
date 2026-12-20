@@ -374,6 +374,91 @@ def enroll_device_key(client, ip, filename):
         os.fsync(saved.fileno())
 
 
+_SHOW_LINE = re.compile(r"^(?:show|get)\b", re.I)
+
+
+def _is_prompt_line(line, prompt):
+    """A line that is only the device prompt, including the learned host name and its mode suffix."""
+    stripped = line.strip()
+    return bool(stripped and (prompt.search("\n" + stripped) or re.match(r"^\S*[#>]$", stripped)))
+
+
+def _is_caret_error(text, cmd, prompt):
+    """True when the device answered only with a caret line: the command is not valid at this CLI level."""
+    if "^" not in text:
+        return False
+    kept = [ln for ln in text.splitlines() if ln.strip() not in (cmd, "")]
+    while kept and (not kept[-1].strip() or _is_prompt_line(kept[-1], prompt)):
+        kept.pop()
+    core = "\n".join(kept).strip()
+    return bool(core and re.match(r"^\^+$", core))
+
+
+def _retry_at_higher_level(chan, prompt, cmd, apv_src, notes):
+    """Repeat a show command that the device refused at this level, in engineer mode and then in config mode.
+
+    The engineer-mode challenge is answered by the framework's own helper (lib/apv/eng_challenge.py in apv_src);
+    where the framework has none, nothing is sent. Returns (output, complete, wire_bytes) of the attempt the
+    device accepted, or None when none was; the original answer then stands. The session is left at the
+    level it started from."""
+    eng_dir = apv_src.rstrip("/") + "/lib/apv"
+    if eng_dir not in sys.path:
+        sys.path.append(eng_dir)
+    try:
+        from eng_challenge import generate_response
+    except Exception:
+        return None
+    chan.send("conf ter\n")
+    cfg_reply, cfg_ok = read_until_prompt(chan, prompt, PROMPT_WAIT_S)
+    if cfg_ok and "(config)#" not in cfg_reply:
+        chan.send("config ter force\n")
+        cfg_reply, cfg_ok = read_until_prompt(chan, prompt, PROMPT_WAIT_S)
+    if not (cfg_ok and "(config)#" in cfg_reply):
+        return None
+    accepted = None
+    try:
+        in_eng = False
+        try:
+            chan.send("engineering\n")
+            chal_out, chal_ok = read_until_prompt(chan, re.compile(r"response:[ \t]*$", re.I), PROMPT_WAIT_S,
+                                                  quiet=0.15)
+            match = re.search(r"challenge:\s*([^\r\n]+)", chal_out, re.I) if chal_ok else None
+            if match:
+                signature = generate_response(match.group(1).strip(), append_newline=False)
+                chan.send("--begin--\n" + signature + "\n--end--\n")
+                eng_enter, eng_ok = read_until_prompt(chan, prompt, PROMPT_WAIT_S)
+                if eng_ok and "(engineer)#" in eng_enter:
+                    in_eng = True
+                    wire = []
+                    chan.send(cmd + "\n")
+                    eng_out, eng_complete = read_until_prompt(chan, prompt, COMMAND_WAIT_S, raw_bytes=wire)
+                    if not _is_caret_error(eng_out, cmd, prompt):
+                        notes.append("executed in engineer mode")
+                        accepted = (eng_out, eng_complete, wire)
+        finally:
+            if in_eng:
+                try:
+                    chan.send("exit\n")
+                    read_until_prompt(chan, prompt, PROMPT_WAIT_S)
+                except Exception:
+                    pass
+        if accepted is None:
+            # The command may be a config-level show.
+            wire = []
+            chan.send(cmd + "\n")
+            cfg_out, cfg_complete = read_until_prompt(chan, prompt, COMMAND_WAIT_S, raw_bytes=wire)
+            if not _is_caret_error(cfg_out, cmd, prompt):
+                notes.append("executed in config mode")
+                accepted = (cfg_out, cfg_complete, wire)
+    finally:
+        try:
+            chan.send("exit\n")
+            read_until_prompt(chan, prompt, PROMPT_WAIT_S)
+        except Exception:
+            pass
+    return accepted
+
+
 def op_probe(req):
     import paramiko
 
@@ -423,6 +508,11 @@ def op_probe(req):
         chan.send(cmd + "\n")
         limits = {"max_wire_bytes": 8192} if cmd.startswith('curl "file://') else {}
         out, complete = read_until_prompt(chan, prompt, COMMAND_WAIT_S, raw_bytes=wire_bytes, **limits)
+        if req.get("apv_src") and _SHOW_LINE.match(cmd) and _is_caret_error(out, cmd, prompt):
+            # The command may belong to a higher CLI level than the login lands in (CLI_LEVEL_ENGINEER).
+            retried = _retry_at_higher_level(chan, prompt, cmd, req["apv_src"], notes)
+            if retried is not None:
+                out, complete, wire_bytes = retried
     except Exception as exc:
         result = {"error": "%s: %s" % (type(exc).__name__, exc), "reached_device": reached}
         if isinstance(exc, getattr(paramiko, "AuthenticationException", ())):
@@ -434,7 +524,7 @@ def op_probe(req):
     raw = out.splitlines()
     lines = [ln for ln in raw if ln.strip() not in (cmd, "")]
     tail = list(lines)
-    while tail and (not tail[-1].strip() or re.match(r"^\S*[#>]$", tail[-1].strip())):
+    while tail and (not tail[-1].strip() or _is_prompt_line(tail[-1], prompt)):
         tail.pop()
     core = "\n".join(tail).strip()
     if core and re.match(r"^\^+$", core):

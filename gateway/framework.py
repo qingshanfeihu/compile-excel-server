@@ -766,6 +766,7 @@ def probe(cfg: GatewayConfig, command: str, build: str, device_index: int) -> di
     try:
         reply = agent_call(cfg, {"op": "probe", "ip": ips[device_index], "user": creds["user"],
                                  "passwd": creds["passwd"], "command": command,
+                                 "apv_src": str(cfg.apv_src),
                                  "login_marker": str(marker), **trust}, timeout=90)
         # Raw terminal captures are internal: an opaque encoding bypasses text scrubbing.
         text_fields = ("command", "output", "note", "error", "stderr")
