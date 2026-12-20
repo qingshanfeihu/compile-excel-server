@@ -587,7 +587,9 @@ def probe_target(device_count: int, index: int | None, host: Any) -> ProbeTarget
 
     The devices keep the indexes 0 to device_count - 1 and the hosts of framework.BED_HOST_ORDER follow them, so an
     index means one thing on a given bed; a host name means the same on every bed. A request that gives both must
-    name the same target. Only the fixed order is known here: whether the conf declares the host is checked once the
+    name the same target: that is what catches a seat registered by number for a bed with another number of devices
+    (with three devices index 3 is clientc, with two it is clientd), which would otherwise read another host than
+    the one named. Only the fixed order is known here: whether the conf declares the host is checked once the
     caller holds the lease (framework.host_probe)."""
     seats = framework.host_seats(device_count)
     if host is None:
