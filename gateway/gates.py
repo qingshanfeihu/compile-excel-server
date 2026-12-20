@@ -32,6 +32,7 @@ from .vendor.cex_core.scan_destructive import (
     scan_lines,
 )
 
+# A size limit is at least 128 MiB (the owner's rule of 2026-12-14). The row and column limits are counts.
 MAX_XLSX_BYTES = 128 * 1024 * 1024
 MAX_ROWS = 20000
 MAX_COLUMNS = 64
