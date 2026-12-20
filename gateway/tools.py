@@ -42,20 +42,183 @@ _PROBE_RE = re.compile(r"^(?:show|get)(?: +[A-Za-z0-9_.,:/@%+=*\"'-]+)* *$", re.
 # probe_show on a bed host (device_index 2-9 beyond the devices): one Linux line made only of the programs and
 # options below, so that what reaches a bed host can only read. The Hub checks such lines with a list of its own
 # before it sends them; this one is the last gate and does not rely on it.
-_RO_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
-_RO_SIMPLE = frozenset((
-    "cat", "head", "tail", "grep", "egrep", "fgrep", "wc", "ls", "stat",
-    "file", "du", "df", "free", "ps", "uptime", "uname", "id", "whoami",
-    "which", "ss", "netstat", "cut", "tr",
-))
-_RO_SPECIAL = frozenset((
-    "date", "hostname", "ip", "ifconfig", "arp", "awk", "sort", "uniq",
-    "sed", "find", "curl", "nghttp", "h2load", "openssl",
-))
-# Options of the otherwise plain reading programs that act on the host: ss -K/--kill destroys sockets, file
-# -C/--compile writes a compiled magic file, df --sync flushes the file systems. A GNU long option may be cut to
-# any prefix that is still unique, so every prefix of these long options is refused with it.
-_RO_ACTING_OPTIONS = {"ss": ("K", "kill"), "file": ("C", "compile"), "df": ("", "sync")}
+_RO_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]")
+# Exact read-only options. getopt_long accepts any unique prefix of a long
+# option (https://man7.org/linux/man-pages/man3/getopt_long.3.html), including
+# options that write. Colon and "=" suffixes describe value arity as in the
+# corresponding Hub READ_OPTIONS table.
+_RO_OPTIONS = {
+    "cat": (
+        "AbEnstTuv",
+        "show-all number-nonblank show-ends number squeeze-blank show-tabs show-nonprinting help version",
+    ),
+    "head": (
+        "qv0123456789zc:n:",
+        "quiet silent verbose zero-terminated help version bytes= lines=",
+    ),
+    "tail": (
+        "Ffqv0123456789zrc:n:s:",
+        "retry quiet silent verbose zero-terminated help version bytes= lines= max-unchanged-stats= pid= sleep-interval= follow=?",
+    ),
+    "grep": (
+        "EFGPivwxbHhLlonqscaIUrzRZyTe:f:m:A:B:C:d:D:",
+        "extended-regexp fixed-strings basic-regexp perl-regexp ignore-case invert-match word-regexp line-regexp null-data no-messages count files-without-match files-with-matches only-matching quiet silent text binary line-number byte-offset with-filename no-filename initial-tab null recursive dereference-recursive line-buffered help version regexp= file= max-count= before-context= after-context= context= directories= devices= exclude= exclude-from= exclude-dir= include= label= binary-files= color=? colour=?",
+    ),
+    "wc": (
+        "clLmw",
+        "bytes chars lines max-line-length words help version files0-from=",
+    ),
+    "ls": (
+        "aAbBcCdDfFgGhHiklLmMnNoOpPqQrRsStuUvxXZ1I:T:w:",
+        "all almost-all author escape directory dired file-type full-time group-directories-first human-readable inode kibibytes literal numeric-uid-gid no-group hide-control-chars show-control-chars reverse size recursive si context zero help version block-size= format= hide= ignore= indicator-style= sort= time= time-style= tabsize= width= quoting-style= classify=? color=? hyperlink=?",
+    ),
+    "stat": (
+        "fLtc:",
+        "dereference file-system terse help version format= printf= cached=?",
+    ),
+    "file": (
+        "bcdhiklLnNrsvzZ0e:f:F:m:P:",
+        "brief checking-printout debug dereference no-dereference ignore-printf mime mime-type mime-encoding keep-going list no-buffer no-pad raw special-files version compress compress-no-fork print0 help exclude= exclude-quiet= files-from= separator= magic-file= parameter=",
+    ),
+    "du": (
+        "abcDhHkLlsxS0PB:d:t:X:",
+        "all apparent-size count-links dereference dereference-args human-readable inodes kilo one-file-system no-dereference separate-dirs si summarize total null help version block-size= exclude= exclude-from= files0-from= max-depth= threshold= time-style= time=?",
+    ),
+    "df": (
+        "aHhiklmPTB:t:x:",
+        "all human-readable inodes local no-sync portability si total print-type help version block-size= type= exclude-type= output=?",
+    ),
+    "free": (
+        "bkmghtlVwc:s:",
+        "bytes kilo mega giga tera peta kibi mebi gibi tebi pebi human si lohi total wide help version count= seconds=",
+    ),
+    "ps": (
+        "aAdefHjlLMPsTwZC:G:g:o:p:t:U:u:",
+        "context cumulative deselect forest headers no-headers no-heading info version help cols= columns= width= rows= lines= format= group= user= Group= User= pid= ppid= sid= tty= sort=",
+    ),
+    "uptime": (
+        "psV",
+        "pretty since help version",
+    ),
+    "uname": (
+        "amnrspvio",
+        "all machine nodename kernel-release kernel-name processor hardware-platform operating-system kernel-version help version",
+    ),
+    "id": (
+        "aGgnruzZ",
+        "group groups name real user zero context help version",
+    ),
+    "whoami": (
+        "",
+        "help version",
+    ),
+    "which": (
+        "a",
+        "all help version skip-dot skip-tilde show-dot show-tilde tty-only",
+    ),
+    "ss": (
+        "aBbdeEilmnoOprRsStuUwxXz46HZTA:f:F:",
+        "all listening numeric resolve options extended memory processes info summary timers contexts ipv4 ipv6 packet netlink sctp tcp udp raw unix help version oneline bpf cgroup no-header query= family= filter=",
+    ),
+    "netstat": (
+        "acCDeFgilMnNoprstTuvVwWxA:",
+        "all continuous cache extend fib groups interfaces listening masquerade numeric numeric-hosts numeric-ports numeric-users programs route statistics timer verbose wide tcp udp raw unix udplite sctp help version protocol=",
+    ),
+    "cut": (
+        "nszb:c:d:f:",
+        "complement only-delimited zero-terminated help version bytes= characters= fields= delimiter= output-delimiter=",
+    ),
+    "tr": (
+        "cCdst",
+        "complement delete squeeze-repeats truncate-set1 help version",
+    ),
+    "sort": (
+        "bCcdfigMhnRrsuVzmk:S:t:T:",
+        "ignore-leading-blanks check dictionary-order ignore-case general-numeric-sort ignore-nonprinting month-sort human-numeric-sort numeric-sort random-sort reverse stable unique version-sort zero-terminated merge help version batch-size= buffer-size= field-separator= files0-from= key= parallel= random-source= sort= temporary-directory=",
+    ),
+    "uniq": (
+        "cdiuzf:s:w:D::",
+        "count repeated ignore-case unique zero-terminated help version skip-fields= skip-chars= check-chars= all-repeated=? group=?",
+    ),
+    "sed": (
+        "nErsuze:l:",
+        "quiet silent regexp-extended separate unbuffered null-data posix sandbox debug help version expression= line-length=",
+    ),
+    "awk": (
+        "bcCMNOPStVe:F:v:L::",
+        "characters-as-bytes traditional copyright gen-pot bignum use-lc-numeric optimize posix sandbox non-decimal-data lint-old no-optimize re-interval help version source= field-separator= assign= lint=?",
+    ),
+    "date": (
+        "uRd:r:I::",
+        "universal utc rfc-email rfc-822 help version date= reference= rfc-3339= iso-8601=?",
+    ),
+    "arp": (
+        "aenvVhA:H:i:",
+        "all numeric verbose version help protocol= hardware-type= device=",
+    ),
+}
+_RO_OPTIONS["egrep"] = _RO_OPTIONS["grep"]
+_RO_OPTIONS["fgrep"] = _RO_OPTIONS["grep"]
+_RO_SPECIAL = frozenset(("hostname", "ip", "ifconfig", "find", "curl", "nghttp", "h2load", "openssl"))
+
+
+def _read_options(prog, args):
+    short, long = _RO_OPTIONS[prog]
+    arity = {}
+    for name, suffix in re.findall(r"([^:])(:{0,2})", short):
+        arity["-" + name] = "required" if suffix == ":" else "optional" if suffix == "::" else "flag"
+    for option in long.split():
+        name, sep, suffix = option.partition("=")
+        arity["--" + name] = "flag" if not sep else "optional" if suffix == "?" else "required"
+    options, operands = [], []
+    first_operand_at = float("inf")
+    allowed = ", ".join(arity)
+    end_options = False
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if end_options or arg == "-" or not arg.startswith("-"):
+            if not operands:
+                first_operand_at = i + 1
+            operands.append(arg)
+        elif arg == "--":
+            end_options = True
+        else:
+            position = i + 1
+            invalid = f"{prog} argument {position}: received {arg!r}. Allowed options (full spellings): {allowed or 'none'}"
+            if arg.startswith("--"):
+                name, sep, inline = arg.partition("=")
+                kind = arity.get(name)
+                if kind is None or (kind == "flag" and sep):
+                    return invalid
+                value = inline if sep else None
+                if kind == "required" and not sep:
+                    i += 1
+                    if i >= len(args):
+                        return f"{prog} argument {position}: received {arg!r}; {name} requires a value"
+                    value = args[i]
+                options.append((name, value, position))
+            else:
+                for offset in range(1, len(arg)):
+                    name = "-" + arg[offset]
+                    kind = arity.get(name)
+                    if kind is None:
+                        return invalid
+                    if kind == "flag":
+                        options.append((name, None, position))
+                        continue
+                    value = arg[offset + 1:] or None
+                    if kind == "required" and value is None:
+                        i += 1
+                        if i >= len(args):
+                            return f"{prog} argument {position}: received {arg!r}; {name} requires a value"
+                        value = args[i]
+                    options.append((name, value, position))
+                    break
+        i += 1
+    return options, operands, first_operand_at
+
+
 _RO_IP_FLAGS = frozenset((
     "-4", "-6", "-o", "-oneline", "-s", "-stat", "-stats", "-br", "-brief",
     "-d", "-details", "-j", "-json", "-r", "-resolve", "-c", "-color",
@@ -71,11 +234,13 @@ _RO_HOSTNAME_FLAGS = frozenset((
     "-A", "--all-fqdns", "-y", "--yp", "--nis",
 ))
 _RO_OPENSSL_VER_FLAGS = frozenset(("-a", "-v", "-b", "-o", "-f", "-p", "-d", "-e", "-m", "-r"))
-_RO_OPENSSL_X509_FORBIDDEN = frozenset((
-    "-out", "-signkey", "-CA", "-CAkey", "-CAcreateserial", "-CAserial",
-    "-req", "-key", "-clrext", "-addtrust", "-addreject", "-setalias",
-    "-clrtrust", "-clrreject",
+_RO_OPENSSL_X509_FLAGS = frozenset((
+    "-noout", "-text", "-dates", "-startdate", "-enddate", "-subject", "-issuer", "-serial", "-next_serial",
+    "-fingerprint", "-hash", "-subject_hash", "-subject_hash_old", "-issuer_hash", "-issuer_hash_old",
+    "-ocspid", "-ocsp_uri", "-email", "-pubkey", "-modulus", "-purpose", "-alias",
+    "-md5", "-sha1", "-sha224", "-sha256", "-sha384", "-sha512",
 ))
+_RO_OPENSSL_X509_VALUES = frozenset(("-in", "-inform", "-nameopt", "-certopt", "-ext", "-checkend", "-checkhost", "-checkemail", "-checkip"))
 
 
 def _sed_expression_problem(expr):
@@ -154,18 +319,39 @@ def _sed_expression_problem(expr):
     return None
 
 
-def _acting_option(prog, args):
-    """The first argument of prog that acts on the host instead of reading it, or None."""
-    short, long_name = _RO_ACTING_OPTIONS.get(prog, ("", ""))
-    for arg in args:
-        if arg == "--":
-            break
-        if arg.startswith("--"):
-            name = arg[2:].split("=", 1)[0]
-            if name and long_name.startswith(name):
-                return arg
-        elif arg.startswith("-") and short and short in arg[1:]:
-            return arg
+def _segment_options_problem(prog, args):
+    parsed = _read_options(prog, args)
+    if isinstance(parsed, str):
+        return parsed
+    options, operands, first_operand_at = parsed
+    if prog == "sed":
+        if not any(name in ("-n", "--quiet", "--silent") for name, _, _ in options):
+            return "sed requires -n, --quiet or --silent"
+        explicit = [(value, position) for name, value, position in options if name in ("-e", "--expression")]
+        scripts = [value for value, _ in explicit]
+        if first_operand_at < (explicit[0][1] if explicit else float("inf")):
+            scripts.append(operands[0])
+        for script in scripts:
+            problem = _sed_expression_problem(script)
+            if problem is not None:
+                return problem
+    elif prog == "awk":
+        explicit = [(value, position) for name, value, position in options if name in ("-e", "--source")]
+        programs = [value for value, _ in explicit]
+        if first_operand_at < (explicit[0][1] if explicit else float("inf")):
+            programs.append(operands[0])
+        for pr in programs:
+            stripped = re.sub(r'"(?:\\.|[^"\\])*"', '""', pr)
+            if re.search(r"@(?:include|load)\b", stripped):
+                return "awk forbids loading external code"
+            if re.search(r"\bsystem\s*\(", stripped) or re.search(r"\bgetline\b", stripped) or re.search(r"(^|[^|])\|([^|]|$)", stripped) or ">>" in stripped or re.search(r"\bprintf?\b[^;{}]*>", stripped):
+                return "awk system/getline/pipe/redirection forbidden"
+    elif prog == "date":
+        if not all(arg.startswith("+") for arg in operands):
+            return "date requires + at the start of every format operand"
+    elif prog == "uniq":
+        if len(operands) > 1:
+            return "uniq forbids an output file operand"
     return None
 
 
@@ -212,15 +398,22 @@ def _readonly_linux_problem(cmd):
             while i < n:
                 c = text[i]
                 if c == "\\":
-                    word.append(text[i + 1])
-                    i += 2
+                    if i + 1 >= n:
+                        return "trailing backslash"
+                    nxt = text[i + 1]
+                    if nxt in ('$', '`', '"', '\\'):
+                        word.append(nxt)
+                        i += 2
+                    else:
+                        word.append(c)
+                        i += 1
                     continue
                 if c == '"':
                     closed = True
                     i += 1
                     break
-                if c == "`" or (c == "$" and i + 1 < n and text[i + 1] == "("):
-                    return "command substitution is forbidden"
+                if c in ("`", "$"):
+                    return "shell variable and command expansion is forbidden"
                 word.append(c)
                 i += 1
             if not closed:
@@ -241,8 +434,10 @@ def _readonly_linux_problem(cmd):
                 i += 4
                 continue
             return "redirection other than 2>&1 is forbidden"
-        if ch == "`" or (ch == "$" and i + 1 < n and text[i + 1] == "("):
-            return "command substitution is forbidden"
+        if ch in ("`", "$"):
+            return "shell variable and command expansion is forbidden"
+        if ch in "*?[]":
+            return "Unquoted filename expansion is forbidden; quote or escape the literal pattern"
         if ch in ("(", ")", "{", "}"):
             return "subshell or brace group is forbidden"
         if ch in (">", "<"):
@@ -306,11 +501,17 @@ def _readonly_linux_problem(cmd):
         prog, args = seg[0], seg[1:]
         if not prog or "=" in prog or "/" in prog:
             return "command must be a bare whitelisted program name: %r" % prog
-        if prog in _RO_SIMPLE:
-            acting = _acting_option(prog, args)
-            if acting is not None:
-                return "%s option acts on the host instead of reading it: %s" % (prog, acting)
+        if prog in _RO_OPTIONS:
+            problem = _segment_options_problem(prog, args)
+            if problem is not None:
+                return problem
             continue
+        long_flags = (tuple(flag for flag in _RO_HOSTNAME_FLAGS if flag.startswith("--")) if prog == "hostname"
+                      else ("--version",) if prog in ("curl", "nghttp", "h2load")
+                      else ("--help", "--version") if prog == "find" else ())
+        for i, arg in enumerate(args, 1):
+            if arg.startswith("--") and arg != "--" and arg not in long_flags:
+                return f"{prog} argument {i}: received {arg!r}. Allowed long options (full spellings): {', '.join(sorted(long_flags)) or 'none'}"
         if prog not in _RO_SPECIAL:
             return "program not in read-only allowlist: %s" % prog
         if prog == "ip":
@@ -331,158 +532,9 @@ def _readonly_linux_problem(cmd):
         elif prog == "ifconfig":
             if len(args) > 1 or (len(args) == 1 and args[0] not in ("-a", "-s") and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:@-]*", args[0])):
                 return "ifconfig only allows bare or single interface read"
-        elif prog == "arp":
-            for a in args:
-                if a == "--":
-                    break
-                if a in ("--set", "--delete", "--file") or (a.startswith("-") and not a.startswith("--") and any(c in a[1:] for c in "sdf")):
-                    return "mutating arp option forbidden: %s" % a
-        elif prog == "date":
-            end_opts = False
-            idx = 0
-            while idx < len(args):
-                a = args[idx]
-                if not end_opts and a == "--":
-                    end_opts = True
-                elif not end_opts and a.startswith("--"):
-                    if a == "--set" or a.startswith("--set=") or a == "--file" or a.startswith("--file="):
-                        return "date option forbidden: %s" % a
-                    if a in ("--date", "--reference"):
-                        idx += 1
-                elif not end_opts and a.startswith("-") and len(a) > 1:
-                    for k, f in enumerate(a[1:]):
-                        if f in ("s", "f"):
-                            return "date option forbidden: %s" % a
-                        if f == "I":
-                            break
-                        if f in ("d", "r"):
-                            if k == len(a) - 2:
-                                idx += 1
-                            break
-                elif not a.startswith("+"):
-                    return "setting date is forbidden"
-                idx += 1
         elif prog == "hostname":
             if any(a not in _RO_HOSTNAME_FLAGS for a in args):
                 return "hostname only allows read-only flags"
-        elif prog == "sort":
-            for a in args:
-                if a == "--":
-                    break
-                if a in ("-o", "--output") or a.startswith("--output=") or a.startswith("--compress-program") or (a.startswith("-") and not a.startswith("--") and "o" in a[1:]):
-                    return "sort write/exec option forbidden"
-        elif prog == "uniq":
-            pos = 0
-            end_opts = False
-            idx = 0
-            while idx < len(args):
-                a = args[idx]
-                if not end_opts and a == "--":
-                    end_opts = True
-                elif not end_opts and a.startswith("-") and len(a) > 1:
-                    if a in ("-f", "-s", "-w", "--skip-fields", "--skip-chars", "--check-chars"):
-                        idx += 1
-                else:
-                    pos += 1
-                    if pos > 1:
-                        return "uniq output file forbidden"
-                idx += 1
-        elif prog == "sed":
-            has_quiet = False
-            scripts = []
-            explicit = False
-            end_opts = False
-            idx = 0
-            while idx < len(args):
-                a = args[idx]
-                if not end_opts and a == "--":
-                    end_opts = True
-                elif not end_opts and a.startswith("--"):
-                    if a == "--in-place" or a.startswith("--in-place=") or a == "--file" or a.startswith("--file="):
-                        return "sed mutating/file option forbidden"
-                    if a in ("--quiet", "--silent"):
-                        has_quiet = True
-                    elif a == "--expression":
-                        idx += 1
-                        if idx >= len(args):
-                            return "sed missing expression"
-                        scripts.append(args[idx])
-                        explicit = True
-                    elif a.startswith("--expression="):
-                        scripts.append(a[len("--expression="):])
-                        explicit = True
-                elif not end_opts and a.startswith("-") and len(a) > 1:
-                    for k, f in enumerate(a[1:]):
-                        if f in ("i", "f"):
-                            return "sed mutating/file option forbidden"
-                        if f == "n":
-                            has_quiet = True
-                        if f == "e":
-                            rest = a[k + 2:]
-                            if rest:
-                                scripts.append(rest)
-                            else:
-                                idx += 1
-                                if idx >= len(args):
-                                    return "sed missing expression"
-                                scripts.append(args[idx])
-                            explicit = True
-                            break
-                elif not explicit:
-                    scripts.append(a)
-                    explicit = True
-                idx += 1
-            if not has_quiet:
-                return "sed requires -n/--quiet"
-            for sc in scripts:
-                problem = _sed_expression_problem(sc)
-                if problem is not None:
-                    return problem
-        elif prog == "awk":
-            progs = []
-            explicit = False
-            end_opts = False
-            idx = 0
-            while idx < len(args):
-                a = args[idx]
-                if not end_opts and a == "--":
-                    end_opts = True
-                elif not end_opts and a.startswith("--"):
-                    if a.startswith(("--file", "--include", "--load")):
-                        return "awk option forbidden: %s" % a
-                    if a == "--source":
-                        idx += 1
-                        if idx >= len(args):
-                            return "awk missing source"
-                        progs.append(args[idx])
-                        explicit = True
-                    elif a.startswith("--source="):
-                        progs.append(a[len("--source="):])
-                        explicit = True
-                    elif a in ("--field-separator", "--assign"):
-                        idx += 1
-                elif not end_opts and a.startswith("-") and len(a) > 1:
-                    if a[1] in ("f", "i", "l"):
-                        return "awk option forbidden: %s" % a
-                    if a == "-e":
-                        idx += 1
-                        if idx >= len(args):
-                            return "awk missing source"
-                        progs.append(args[idx])
-                        explicit = True
-                    elif a.startswith("-e"):
-                        progs.append(a[2:])
-                        explicit = True
-                    elif a in ("-F", "-v"):
-                        idx += 1
-                elif not explicit:
-                    progs.append(a)
-                    explicit = True
-                idx += 1
-            for pr in progs:
-                stripped = re.sub(r'"(?:\\.|[^"\\])*"', '""', pr)
-                if re.search(r"\bsystem\s*\(", stripped) or re.search(r"\bgetline\b", stripped) or re.search(r"(^|[^|])\|([^|]|$)", stripped) or ">>" in stripped or re.search(r"\bprintf?\b[^;{}]*>", stripped):
-                    return "awk system/getline/pipe/redirection forbidden"
         elif prog == "find":
             if any(re.match(r"^-(?:exec|execdir|ok|okdir|delete|fls|fprint|fprint0|fprintf)(?:$|=)", a, re.I) for a in args):
                 return "find mutating/exec option forbidden"
@@ -499,8 +551,20 @@ def _readonly_linux_problem(cmd):
                 if any(a not in _RO_OPENSSL_VER_FLAGS for a in args[1:]):
                     return "openssl version flag not allowed"
             elif args[0] == "x509":
-                if "-noout" not in args[1:] or any(a in _RO_OPENSSL_X509_FORBIDDEN for a in args[1:]):
-                    return "openssl x509 must be read-only (-noout)"
+                noout = False
+                i = 1
+                while i < len(args):
+                    arg = args[i]
+                    if arg in _RO_OPENSSL_X509_FLAGS:
+                        noout = noout or arg == "-noout"
+                    elif arg in _RO_OPENSSL_X509_VALUES and i + 1 < len(args):
+                        i += 1
+                    else:
+                        allowed = sorted(_RO_OPENSSL_X509_FLAGS | _RO_OPENSSL_X509_VALUES)
+                        return f"openssl x509 argument {i}: received {arg!r}. Allowed options: {', '.join(allowed)}"
+                    i += 1
+                if not noout:
+                    return "openssl x509 requires -noout"
             else:
                 return "openssl only allows version or x509 -noout"
     return None
