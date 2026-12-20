@@ -1,4 +1,5 @@
-"""probe_show on a bed host: one read-only Linux line, a pinned host key, and an index that never shadows a device."""
+"""probe_show on a bed host: one read-only Linux line, a pinned host key, an index that never shadows a device, and a
+host that follows the devices at an index of the bed or is named."""
 
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ from gateway import framework
 from gateway.agent import jumphost_agent
 from gateway.tools import _readonly_linux_problem
 
+from conftest import BUILD
 from test_gateway import ALICE, BOB, _lease
 
 # The lines the read-only check of a bed host accepts and refuses. The gateway is the last gate, so a line that can
@@ -220,7 +222,7 @@ def test_probe_show_reads_a_bed_host_beyond_the_devices(fake_env, monkeypatch):
     monkeypatch.setattr(framework, "agent_call", agent)
     out = gw.call(ALICE, "probe_show", {**lease, "command": "  uname -sr  ", "device_index": 2})
     assert out["ok"] and out["output"] == "Linux 5.15\n" and out["host"] == "clientc"
-    assert out["reached_device"] is True
+    assert out["device_index"] == 2 and out["reached_device"] is True
     assert [(r["op"], r["host"], r["ip"], r["command"]) for r in sent] == [
         ("host_probe", "clientc", "192.0.2.31", "uname -sr")]
     assert sent[0]["pins"] == str(gw.cfg.state_dir / "bed_host_key_pins.json")
@@ -282,21 +284,193 @@ def test_a_caller_without_the_lease_is_told_nothing_of_an_unreadable_conf(fake_e
     assert holder["ok"] is False and holder["stage"] == "probe" and holder["reached_device"] is False
 
 
-def test_a_device_keeps_its_index_when_the_bed_has_more_than_two(fake_env, monkeypatch):
+# The hosts of the fixed order, each with an address of its own, and the number of devices as the bed has them.
+FIXED_ORDER = ("clientc", "clientd", "cliente", "routera", "routerb", "server213", "server231", "server232")
+
+
+def _bed(gw, devices=2, *, extra=(), marks=()):
+    """A conf with this many devices that declares all eight hosts of the fixed order, then the extra hosts."""
+    path = gw.cfg.conf_path
+    text = path.read_text().replace("ssh_ips = 127.0.0.1, 127.0.0.2",
+                                    "ssh_ips = " + ", ".join(f"127.0.0.{n}" for n in range(1, devices + 1)))
+    if marks:
+        text = text.replace("[comm]\n", "[comm]\nmarks = exec%%" + ",".join(marks) + "\n", 1)
+    hosts = [f"{name} = 192.0.2.{20 + n}" for n, name in enumerate(FIXED_ORDER)]
+    hosts += [f"{name} = 192.0.2.{60 + n}" for n, name in enumerate(extra)]
+    path.write_text(text + "\n[env]\n" + "\n".join(hosts) + "\n")
+
+
+def _hosts_agent(monkeypatch):
+    """An agent that answers every host read and does not echo the host: the answer's host is the gateway's own."""
+    sent = []
+
+    def agent(_cfg, req, **kw):
+        sent.append(req)
+        return {"command": req["command"], "output": "Linux 5.15\n", "reached_device": True}
+    monkeypatch.setattr(framework, "agent_call", agent)
+    return sent
+
+
+def _at(name):
+    return name, f"192.0.2.{20 + FIXED_ORDER.index(name)}"
+
+
+def test_with_two_devices_the_hosts_keep_the_indexes_2_to_9_that_callers_send(fake_env, monkeypatch):
     gw = fake_env["gateway"]
-    _with_hosts(gw, ssh_ips=["127.0.0.1", "127.0.0.2", "127.0.0.3"])
-    lease = _lease(gw)
-    reads = []
+    _bed(gw, devices=2)
+    lease, sent = _lease(gw), _hosts_agent(monkeypatch)
+    for position, name in enumerate(FIXED_ORDER):
+        out = gw.call(ALICE, "probe_show", {**lease, "command": "uname -sr", "device_index": 2 + position})
+        assert out["ok"] and out["device_index"] == 2 + position and out["host"] == name, out
+    assert [(r["host"], r["ip"]) for r in sent] == [_at(name) for name in FIXED_ORDER]
+
+
+def test_with_three_devices_index_2_is_a_device_and_the_hosts_are_3_to_10(fake_env, monkeypatch):
+    gw = fake_env["gateway"]
+    _bed(gw, devices=3)
+    lease, sent, reads = _lease(gw), _hosts_agent(monkeypatch), []
     monkeypatch.setattr(framework, "probe", lambda cfg, cmd, build, idx: (
         reads.append((cmd, idx)) or {"command": cmd, "output": "ok", "reached_device": True}))
-    monkeypatch.setattr(framework, "agent_call", lambda *a, **kw: pytest.fail("the third device is not a host"))
-    assert gw.call(ALICE, "probe_show", {**lease, "command": "show version", "device_index": 2})["ok"]
-    assert reads == [("show version", 2)]
+    device = gw.call(ALICE, "probe_show", {**lease, "command": "show version", "device_index": 2})
+    assert device["ok"] and device["device_index"] == 2 and "host" not in device
+    assert reads == [("show version", 2)] and sent == []
     refused = gw.call(ALICE, "probe_show", {**lease, "command": "uname", "device_index": 2})
     assert not refused["ok"] and "show/get" in refused["error"]
-    # The hosts begin after the three devices: index 3 is the second host of the fixed list.
-    monkeypatch.setattr(framework, "agent_call", lambda _c, req, **kw: {"output": "x", "host": req["host"]})
-    assert gw.call(ALICE, "probe_show", {**lease, "command": "uname", "device_index": 3})["host"] == "clientd"
+    for position, name in enumerate(FIXED_ORDER):
+        for how in ({"device_index": 3 + position}, {"host": name}, {"host": name, "device_index": 3 + position}):
+            out = gw.call(ALICE, "probe_show", {**lease, "command": "uname -sr", **how})
+            assert out["ok"] and out["host"] == name and out["device_index"] == 3 + position, (how, out)
+    # Each of the eight hosts was asked for three ways and reached at its own address every time.
+    assert [(r["host"], r["ip"]) for r in sent] == [_at(name) for name in FIXED_ORDER for _ in range(3)]
+    beyond = gw.call(ALICE, "probe_show", {**lease, "command": "uname", "device_index": 11})
+    assert not beyond["ok"] and "0-2 (devices)" in beyond["error"] and "3-10 (bed hosts)" in beyond["error"]
+
+
+@pytest.mark.parametrize("devices", [1, 2, 3, 4])
+def test_a_host_name_reads_the_same_host_whatever_the_number_of_devices(fake_env, monkeypatch, devices):
+    gw = fake_env["gateway"]
+    _bed(gw, devices=devices)
+    lease, sent = _lease(gw), _hosts_agent(monkeypatch)
+    for name in FIXED_ORDER:
+        out = gw.call(ALICE, "probe_show", {**lease, "command": "uname -sr", "host": name})
+        assert out["ok"] and out["host"] == name and out["device_index"] == devices + FIXED_ORDER.index(name), out
+    assert [(r["host"], r["ip"]) for r in sent] == [_at(name) for name in FIXED_ORDER]
+
+
+@pytest.mark.parametrize("devices, asked, facts", [
+    (3, {"host": "clientc", "device_index": 2}, ("device_index 2", "'clientc'", "device_index 3", "device 2")),
+    (2, {"host": "clientd", "device_index": 2}, ("device_index 2", "'clientd'", "device_index 3", "'clientc'")),
+    (2, {"host": "clientc", "device_index": 0}, ("device_index 0", "'clientc'", "device_index 2", "device 0")),
+    (3, {"host": "server232", "device_index": 9}, ("device_index 9", "'server232'", "device_index 10", "'server231'")),
+    (3, {"host": "clientc", "device_index": 11}, ("device_index 11", "'clientc'", "device_index 3", "no target")),
+])
+def test_an_index_and_a_name_that_disagree_are_refused_and_nothing_is_sent(fake_env, monkeypatch, devices, asked,
+                                                                          facts):
+    gw = fake_env["gateway"]
+    _bed(gw, devices=devices)
+    lease, calls = _lease(gw), []
+    monkeypatch.setattr(framework, "agent_call", lambda *a, **kw: calls.append(a) or {"output": "x"})
+    monkeypatch.setattr(framework, "probe", lambda *a: calls.append(a) or {"output": "x"})
+    out = gw.call(ALICE, "probe_show", {**lease, "command": "uname", **asked})
+    assert not out["ok"] and out["stage"] == "admission" and out["reached_device"] is False
+    # The refusal names the position of both, what was received, what each is on this bed and what is allowed.
+    for fact in facts:
+        assert fact in out["error"], (fact, out["error"])
+    assert calls == []
+
+
+def test_a_host_the_conf_declares_beyond_the_fixed_order_is_read_by_name_alone(fake_env, monkeypatch):
+    gw = fake_env["gateway"]
+    _bed(gw, devices=3, extra=("clientf",))
+    lease, sent = _lease(gw), _hosts_agent(monkeypatch)
+    out = gw.call(ALICE, "probe_show", {**lease, "command": "uname -sr", "host": "clientf"})
+    assert out["ok"] and out["host"] == "clientf" and "device_index" not in out
+    assert [(r["host"], r["ip"]) for r in sent] == [("clientf", "192.0.2.60")]
+    refused = gw.call(ALICE, "probe_show", {**lease, "command": "uname -sr", "host": "clientf", "device_index": 11})
+    assert not refused["ok"] and "device_index 11" in refused["error"] and "'clientf'" in refused["error"]
+    assert len(sent) == 1
+
+
+@pytest.mark.parametrize("name", ["", "apv0", "ClientC", " clientc", "server999", "server231"])
+def test_a_name_that_is_no_declared_host_is_refused_with_the_names_the_conf_declares(fake_env, monkeypatch, name):
+    gw = fake_env["gateway"]
+    _with_hosts(gw)   # declares clientc, clientd and server213
+    lease, calls = _lease(gw), []
+    monkeypatch.setattr(framework, "agent_call", lambda *a, **kw: calls.append(a) or {"output": "x"})
+    out = gw.call(ALICE, "probe_show", {**lease, "command": "uname", "host": name})
+    assert not out["ok"] and out["stage"] == "probe" and out["reached_device"] is False
+    assert repr(name) in out["error"] and "clientc, clientd, server213" in out["error"], out["error"]
+    assert calls == []
+
+
+def test_a_host_that_is_not_a_string_is_refused(fake_env, monkeypatch):
+    gw = fake_env["gateway"]
+    _bed(gw)
+    lease = _lease(gw)
+    monkeypatch.setattr(framework, "agent_call", lambda *a, **kw: pytest.fail("nothing is sent for a bad host"))
+    for bad in (3, True, ["clientc"], {"name": "clientc"}):
+        out = gw.call(ALICE, "probe_show", {**lease, "command": "uname", "host": bad})
+        assert not out["ok"] and "host must be a string" in out["error"] and out["stage"] == "admission", bad
+
+
+def test_a_device_answer_says_its_index_and_the_name_the_conf_gives_it(fake_env, monkeypatch):
+    gw = fake_env["gateway"]
+    _bed(gw, devices=3, marks=("APV0", "APV1"))   # the conf names the first two devices only
+    lease = _lease(gw)
+    monkeypatch.setattr(framework, "probe", lambda cfg, cmd, build, idx: {
+        "command": cmd, "output": "ok", "reached_device": True})
+    for asked, index, name in (({}, 0, "APV0"), ({"device_index": 1}, 1, "APV1"), ({"device_index": 2}, 2, None)):
+        out = gw.call(ALICE, "probe_show", {**lease, "command": "show version", **asked})
+        assert out["ok"] and out["device_index"] == index and out.get("device_name") == name, out
+        assert ("device_name" in out) is (name is not None)
+
+
+def test_env_prepare_says_the_index_and_name_of_each_device_and_host_it_read(fake_env, monkeypatch):
+    gw = fake_env["gateway"]
+    _bed(gw, devices=3, extra=("clientf",), marks=("APV0", "APV1", "APV2"))
+    lease, sent = _lease(gw), _hosts_agent(monkeypatch)
+    monkeypatch.setattr(framework, "device_reachable", lambda ip, **_: True)
+    reads = []
+    monkeypatch.setattr(framework, "probe", lambda cfg, cmd, build, idx: (
+        reads.append(idx) or {"output": f"Software Version : {BUILD}\n", "command": cmd, "reached_device": True}))
+    out = gw.call(ALICE, "env_prepare", lease)
+    assert out["ok"] and out["ready"], out
+    assert [(row["device_index"], row["device_name"]) for row in out["device_builds"]] == [
+        (0, "APV0"), (1, "APV1"), (2, "APV2")]
+    assert out["conf"]["hosts"] == [{"device_index": 3 + n, "name": name} for n, name in enumerate(FIXED_ORDER)] + [
+        {"name": "clientf"}]
+    # A caller that takes the listing finds each host where the listing puts it.
+    for entry in out["conf"]["hosts"]:
+        asked = {"device_index": entry["device_index"]} if "device_index" in entry else {"host": entry["name"]}
+        answer = gw.call(ALICE, "probe_show", {**lease, "command": "uname -sr", **asked})
+        assert answer["ok"] and answer["host"] == entry["name"], (entry, answer)
+        assert answer.get("device_index") == entry.get("device_index")
+
+
+def test_the_host_listing_follows_the_fixed_order_and_not_the_order_the_conf_lists_them_in(fake_env, monkeypatch):
+    gw = fake_env["gateway"]
+    path = gw.cfg.conf_path
+    lease = _lease(gw)
+    monkeypatch.setattr(framework, "device_reachable", lambda ip, **_: True)
+    monkeypatch.setattr(framework, "probe", lambda cfg, cmd, build, idx: {"output": f"Software Version : {BUILD}\n"})
+    plain = gw.call(ALICE, "env_prepare", lease)
+    assert "hosts" not in plain["conf"], "a conf without [env] has no host listing"
+    assert all("device_name" not in row for row in plain["device_builds"]), "a conf without marks names no device"
+    path.write_text(path.read_text() + "\n[env]\nserver213 = 192.0.2.213\nzzz = 192.0.2.90\nclientc = 192.0.2.31\n"
+                    "empty =\n")
+    out = gw.call(ALICE, "env_prepare", lease)
+    assert out["conf"]["hosts"] == [{"device_index": 2, "name": "clientc"}, {"device_index": 7, "name": "server213"},
+                                    {"name": "zzz"}]
+
+
+def test_a_request_a_deployed_caller_sends_still_fits_the_published_schema():
+    from gateway.tools import TOOL_SPECS
+    schema = next(spec for spec in TOOL_SPECS if spec["name"] == "probe_show")["input_schema"]
+    sent = {"lease_id": "l", "token": 1, "command": "show version", "device_index": 1}
+    assert set(schema["required"]) <= set(sent) and set(sent) <= set(schema["properties"])
+    assert schema["additionalProperties"] is False and "host" not in schema["required"]
+    assert schema["properties"]["host"]["type"] == "string"
+    assert not {"minLength", "maxLength", "maximum", "exclusiveMaximum"} & set(schema["properties"]["host"])
 
 
 def test_a_malformed_agent_reply_is_not_passed_on(fake_env, monkeypatch):
