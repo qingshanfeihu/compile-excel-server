@@ -18,7 +18,7 @@ from .auth import ACTOR_HEADER, ActorError, AuthError
 from .tools import TOOL_SPECS, Caller, Gateway, ToolError
 
 PROTOCOL_VERSION = "2025-06-18"
-SERVER_INFO = {"name": "compile-excel-gateway", "version": "0.6.10"}
+SERVER_INFO = {"name": "compile-excel-gateway", "version": "0.6.11"}
 # A workbook of MAX_XLSX_BYTES arrives base64-coded, a third larger, inside the JSON request, so the body
 # limit stays twice the workbook limit (it was 64 MiB against 32 MiB).
 MAX_BODY = 256 * 1024 * 1024
