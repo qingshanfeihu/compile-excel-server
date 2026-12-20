@@ -229,6 +229,17 @@ def test_probe_show_reads_a_bed_host_beyond_the_devices(fake_env, monkeypatch):
     assert again["ok"] and sent[1]["host"] == "server213" and sent[1]["ip"] == "192.0.2.213"
 
 
+def test_a_long_host_line_is_passed_whole(fake_env, monkeypatch):
+    gw = fake_env["gateway"]
+    _with_hosts(gw)
+    sent = []
+    monkeypatch.setattr(framework, "agent_call", lambda _c, req, **kw: (
+        sent.append(req["command"]) or {"output": "x", "host": req["host"]}))
+    command = "cat " + " ".join(["/etc/hosts"] * 600)
+    assert gw.call(ALICE, "probe_show", {**_lease(gw), "command": command, "device_index": 2})["ok"]
+    assert sent == [command]
+
+
 def test_a_line_for_one_kind_of_target_is_refused_by_the_other(fake_env, monkeypatch):
     gw = fake_env["gateway"]
     _with_hosts(gw)
@@ -391,11 +402,11 @@ def test_a_bed_host_key_is_pinned_at_the_first_login_and_a_changed_key_gets_no_l
     assert json.loads(pins.read_text()) == {"192.0.2.31": "ssh-ed25519:" + sha256(b"key-1").hexdigest()}
 
 
-def test_a_host_reply_over_the_byte_bound_is_marked_truncated_and_stderr_follows_stdout(tmp_path, monkeypatch):
+def test_a_long_host_reply_is_read_whole_and_stderr_follows_stdout(tmp_path, monkeypatch):
     apv, pins = _framework_with_a_host_login(tmp_path), tmp_path / "pins.json"
     _fake_paramiko(monkeypatch, chunks=[b"a" * 65536] * 5)
     large = jumphost_agent.op_host_probe(_host_request(apv, pins))
-    assert large["truncated"] is True and len(large["output"]) == 262144
+    assert len(large["output"]) == 5 * 65536 and "truncated" not in large
     _fake_paramiko(monkeypatch, chunks=[b"out"], errors=[b"err\n"])
     both = jumphost_agent.op_host_probe(_host_request(apv, pins))
     assert both["output"] == "out\nerr\n" and "truncated" not in both

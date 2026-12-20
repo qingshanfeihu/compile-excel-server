@@ -108,7 +108,7 @@ def test_device_files_and_gateway_samples_never_substitute_for_each_other(tmp_pa
 
 
 def test_file_precheck_rejects_display_text_partial_frames_and_changed_echo():
-    cmd='curl "file:///sample.txt --silent --show-error --max-filesize 4096"'
+    cmd='curl "file:///sample.txt"'
     raw=cmd.encode()+b"\r\nsample \r\nexample#"
     reply=dict(reached_device=True,command=cmd,raw_output_base64=base64.b64encode(raw),output="different")
     assert _file_frame(cmd,reply) == dict(path="/sample.txt",bytes=7,sha256=hashlib.sha256(b"sample ").hexdigest())

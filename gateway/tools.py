@@ -38,7 +38,6 @@ _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 # probe_show：只许 show/get 开头的一行，参数只用这些字符——没有 | ; & ` $ < > \ 换行
 # 这类能接第二条命令、重定向写文件或在设备 shell 里展开的字符
 _PROBE_RE = re.compile(r"^(?:show|get)(?: +[A-Za-z0-9_.,:/@%+=*\"'-]+)* *$", re.IGNORECASE)
-_PROBE_MAX = 400
 
 # probe_show on a bed host (device_index 2-9 beyond the devices): one Linux line made only of the programs and
 # options below, so that what reaches a bed host can only read. The Hub checks such lines with a list of its own
@@ -507,7 +506,7 @@ def _readonly_linux_problem(cmd):
     return None
 _HEX64_RE = re.compile(r"^[a-f0-9]{64}$")
 _SRC_HEX64_RE = re.compile(r"^src:[a-f0-9]{64}$")
-_SERVICE_NAME_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
+_SERVICE_NAME_RE = re.compile(r"^[a-z][a-z0-9_.-]*$")
 
 
 def _service_ready_for_dispatch(reading: dict[str, Any]) -> bool:
@@ -541,7 +540,7 @@ def _service_ready_for_dispatch(reading: dict[str, Any]) -> bool:
         if (not isinstance(resp_sha, str) or not _HEX64_RE.fullmatch(resp_sha)
                 or ("response_sha256" in reading and reading.get("response_sha256") != resp_sha)
                 or not isinstance(source, str) or not _SRC_HEX64_RE.fullmatch(source)
-                or not isinstance(apps, list) or not 1 <= len(apps) <= 32
+                or not isinstance(apps, list) or not apps
                 or any(not isinstance(p, str) or not _SERVICE_NAME_RE.fullmatch(p) for p in apps)
                 or len(set(apps)) != len(apps)):
             return False
@@ -616,8 +615,8 @@ TOOL_SPECS: list[dict[str, Any]] = [
                     "Read-only; needs your lease.",
      "input_schema": _schema({**LEASE_PROPS,
                               "services_only": {"type": "boolean"},
-                              "services": {"type": "array", "uniqueItems": True, "maxItems": 128,
-                                           "items": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$"}},
+                              "services": {"type": "array", "uniqueItems": True,
+                                           "items": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]*$"}},
                               "device_build": {"type": "string", "description": "Build the "
                                                "cases were compiled for; must equal this bed's."}},
                              ["lease_id", "token"])},
@@ -682,16 +681,16 @@ TOOL_SPECS: list[dict[str, Any]] = [
     {"name": "probe_show", "scope": "jumphost:run", "read_only": True,
      "description": "Run one read-only command on a device or on a bed host and return its output. "
                     "device_index selects the target (default 0). An index inside the framework conf's "
-                    "device list is an APV device: one line of at most 400 characters starting with "
-                    "show or get; arguments use letters, digits, spaces and _ . , : / @ % + = * \" ' - "
+                    "device list is an APV device: one line starting with show or get; arguments use "
+                    "letters, digits, spaces and _ . , : / @ % + = * \" ' - "
                     "only (no pipes, ';', '&', '$', backticks, redirection or control characters). "
                     "When the device refuses a show command at its current CLI level (it answers only "
                     "with a caret) and the framework carries its engineer-mode helper, the gateway "
                     "repeats the command in engineer mode, then in config mode, and names the mode "
                     "that answered in note. An index from 2 to 9 beyond the devices is a bed "
                     "host (2 clientc, 3 clientd, 4 cliente, 5 routera, 6 routerb, 7 server213, "
-                    "8 server231, 9 server232): one read-only Linux line of at most 400 characters "
-                    "from a fixed list of reading programs (cat, grep, ls, ss, ip addr show, ...), "
+                    "8 server231, 9 server232): one read-only Linux line from a fixed list of reading "
+                    "programs (cat, grep, ls, ss, ip addr show, ...), "
                     "joined only by pipes, ';' and '&&'; no redirection except 2>&1, no substitution, "
                     "no options that write or act on the host. truncated=true means the output may be incomplete. "
                     "Needs your lease.",
@@ -1143,8 +1142,8 @@ class Gateway:
         # 客户端按哪个构建编的用例：与设备自述的构建不符就不 ready（老客户端不带，照查但注明没核对）。床上装的构建
         # 以设备自述为准（build_install 之后就变了）；配置的 hub.build 只定框架登录设备用哪一段凭据。
         resources = args.get("services", [])
-        if (not isinstance(resources, list) or len(resources) > 128 or
-                not all(isinstance(v, str) and re.fullmatch("[a-z][a-z0-9_.-]{0,63}", v) for v in resources)
+        if (not isinstance(resources, list) or
+                not all(isinstance(v, str) and re.fullmatch("[a-z][a-z0-9_.-]*", v) for v in resources)
                 or len(set(resources)) != len(resources)):
             raise ToolError("services must be a list of distinct registered names")
         if type(args.get("services_only", False)) is not bool:
@@ -1509,15 +1508,13 @@ class Gateway:
                           ([f"{hosts[0]}-{hosts[-1]} (bed hosts)"] if hosts else [])
                 raise ToolError(f"device_index {index} is not a target of this bed; allowed: {' or '.join(allowed)}")
         if host is None:
-            if (_CONTROL_RE.search(command) or len(stripped) > _PROBE_MAX
-                    or not _PROBE_RE.match(stripped)
+            if (_CONTROL_RE.search(command) or not _PROBE_RE.match(stripped)
                     or command.count('"') % 2 or command.count("'") % 2):
                 raise ToolError("probe_show takes one read-only line starting with show/get "
-                                f"(at most {_PROBE_MAX} characters; arguments limited to letters, "
-                                "digits, spaces and _ . , : / @ % + = * \" ' -)")
+                                "(arguments limited to letters, digits, spaces and _ . , : / @ % + = * \" ' -)")
         else:
-            if _CONTROL_RE.search(command) or not stripped or len(stripped) > _PROBE_MAX:
-                raise ToolError(f"probe_show takes one non-empty read-only line (at most {_PROBE_MAX} characters)")
+            if _CONTROL_RE.search(command) or not stripped:
+                raise ToolError("probe_show takes one non-empty read-only line")
             problem = _readonly_linux_problem(stripped)
             if problem is not None:
                 raise ToolError(f"probe_show read-only Linux check refused command: {problem}")

@@ -141,14 +141,18 @@ def _probe(monkeypatch, output_chunks, command="show running-config"):
                                     "command": command})
 
 
-def test_device_file_reply_is_bounded_at_the_reader_without_changing_the_command(monkeypatch):
+def test_device_file_reply_is_read_whole_without_changing_the_command(monkeypatch):
     from hashlib import sha256
     cmd='curl "file:///example.txt"'
     reply = _probe(monkeypatch,[cmd+"\r\n","Alpha\r\n","Beta\r\nAPV#"],cmd)
     assert reply['response_sha256']==sha256(b"Alpha\nBeta").hexdigest()
     assert reply['response_lines']==[sha256(s).hexdigest() for s in (b"Alpha",b"Beta")]
-    large = _probe(monkeypatch,[cmd+"\r\n","A"*8192,"\r\nAPV#"],cmd)
-    assert large['truncated'] and 'response_sha256' not in large
+    # No size or line count cuts a reply short: the digest covers every line of a long one.
+    lines = [("line-%d" % number).encode() for number in range(1000)]
+    large = _probe(monkeypatch,[cmd+"\r\n"]+[line.decode()+"\r\n" for line in lines]+["APV#"],cmd)
+    assert 'truncated' not in large
+    assert large['response_sha256']==sha256(b"\n".join(lines)).hexdigest()
+    assert large['response_lines']==[sha256(line).hexdigest() for line in lines]
 
 
 def test_output_with_hash_lines_arriving_in_chunks_is_read_to_the_prompt(monkeypatch):
@@ -171,11 +175,21 @@ def test_missing_prompt_is_reported_as_truncated(monkeypatch):
     "conf t", "show version; reboot", "show version\nreboot", "show\x1bversion", "",
     "show version | include slb", "show running-config > /tmp/x", "show `reboot`",
     "show $(reboot)", "show version && reboot", "show version & reboot", "shows version",
-    "show a\\b", 'show slb real "r1', "show <x>", "show " + "x" * 400])
+    "show a\\b", 'show slb real "r1', "show <x>"])
 def test_probe_show_refuses_anything_but_one_plain_show_or_get_line(fake_env, command):
     gw = fake_env["gateway"]
     out = gw.call(ALICE, "probe_show", {**_lease(gw), "command": command})
     assert out["ok"] is False and "show/get" in out["error"], command
+
+
+def test_probe_show_passes_a_long_line_whole(fake_env, monkeypatch):
+    gw = fake_env["gateway"]
+    sent = []
+    monkeypatch.setattr(framework, "probe", lambda cfg, cmd, build, idx: (
+        sent.append(cmd) or {"command": cmd, "output": "ok"}))
+    command = "show " + "x" * 5000
+    assert gw.call(ALICE, "probe_show", {**_lease(gw), "command": command})["ok"]
+    assert sent == [command]
 
 
 def test_probe_show_passes_plain_show_and_get_lines(fake_env, monkeypatch):

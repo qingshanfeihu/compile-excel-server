@@ -52,7 +52,7 @@ def _site_ca(service, result, cfg):
         if info.st_uid != os.geteuid() or info.st_mode & 0o077:
             return None
         if path == ca:
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 1024 * 1024:
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 return None
         elif not stat.S_ISDIR(info.st_mode):
             return None
@@ -70,17 +70,17 @@ def _ftps(service, result, cfg):
     # The registration owns a private trust root and one test account for this exact endpoint.
     ca = _site_ca(service, result, cfg)
     target = service["file"]
-    if ca is None or target["bytes"] > 1024 * 1024 or not service.get("auth_ref"):
+    if ca is None or not service.get("auth_ref"):
         return result
     login = ca.parent / "reader.netrc"
     info = login.lstat()
-    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 4096
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
             or info.st_uid != os.geteuid() or info.st_mode & 0o077):
         return result
     # Accept only the single-machine form produced for the test service. No default or second account.
     entry = login.read_bytes().split()
     if (len(entry) != 6 or entry[:3] != [b"machine", service["ip"].encode("ascii"), b"login"]
-            or entry[4] != b"password" or not all(re.fullmatch(rb"[a-zA-Z0-9_.-]{1,192}", entry[i]) for i in (3, 5))):
+            or entry[4] != b"password" or not all(re.fullmatch(rb"[a-zA-Z0-9_.-]+", entry[i]) for i in (3, 5))):
         return result
     address = service["ip"]
     context = ssl.create_default_context(cafile=str(ca))
@@ -144,10 +144,9 @@ def _download(service, result, cfg):
     endpoint = fixture[protocol]
     if (service["host"] != fixture["host"] or service["ip"] != fixture["bind"] or
             service["port"] != endpoint["port"] or service.get("auth_ref") != endpoint.get("auth_ref") or
-            target["path"] != endpoint["path"] or target["bytes"] > 1024 * 1024):
+            target["path"] != endpoint["path"]):
         return result
-    args = ["/usr/bin/curl", "-q", "--silent", "--noproxy", "*", "--max-time", "12", "--proto", "=" + protocol,
-            "--max-filesize", "1048576"]
+    args = ["/usr/bin/curl", "-q", "--silent", "--noproxy", "*", "--max-time", "12", "--proto", "=" + protocol]
     if protocol == "ftp":
         args += ["--ftp-skip-pasv-ip", "--netrc-file", str(base / "reader.netrc")]
     args.append("%s://%s:%d%s" % (protocol, service["ip"], service["port"], target["path"]))
@@ -189,7 +188,7 @@ def _sample(service, result, cfg):
         except FileNotFoundError:
             return dict(result, available=True, status=404, ok=False)
     if (service["auth_ref"] != current["archive_auth_ref"] or service["port"] != current["scp"] or
-            target["path"] != current["archive"] or target["bytes"] > 64 * 1024**2):
+            target["path"] != current["archive"]):
         return result
     # The credential and pinned host key belong exclusively to this private read-only fixture.
     home = base / "client-sandbox"
@@ -232,8 +231,8 @@ def _recorded_rejection(bindings, service, reply):
         return None
     declaration = matches[0]
     protocols, source = declaration.get("applications"), declaration.get("source")
-    if (not isinstance(protocols, list) or not 1 <= len(protocols) <= 32 or
-            any(not isinstance(p,str) or not re.fullmatch(r'[a-z][a-z0-9_.-]{0,63}',p) for p in protocols)
+    if (not isinstance(protocols, list) or not protocols or
+            any(not isinstance(p,str) or not re.fullmatch(r'[a-z][a-z0-9_.-]*',p) for p in protocols)
             or len(set(protocols)) != len(protocols) or service["proto"] not in protocols or
             not isinstance(source,str) or not re.fullmatch("src:[a-f0-9]{64}",source)):
         return None
@@ -269,10 +268,10 @@ def _device_file(service, result, cfg, probe):
             return dict(result, ok=False, client_supports_protocol=False)
     # Only a purpose-bound, complete file reading can establish a byte match.
     target = service["file"]
-    if (not re.fullmatch(r"/[A-Za-z0-9_./-]{1,150}", target["path"]) or
-            any(part in ("", ".", "..") for part in target["path"][1:].split("/")) or target["bytes"] > 4096):
+    if (not re.fullmatch(r"/[A-Za-z0-9_./-]+", target["path"]) or
+            any(part in ("", ".", "..") for part in target["path"][1:].split("/"))):
         return result
-    # Keep the registered file request unchanged. The agent caps the terminal frame instead.
+    # Keep the registered file request unchanged.
     command = 'curl "file://' + target["path"] + '"'
     reply = probe(command, device)
     result["file_command_sha256"] = hashlib.sha256(command.encode("utf-8")).hexdigest()

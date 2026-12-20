@@ -222,7 +222,7 @@ def _erase_forms(drawn):
     return tuple(forms)
 
 
-def read_until_prompt(chan, prompt, timeout, quiet=None, raw=None, raw_bytes=None, max_wire_bytes=None):
+def read_until_prompt(chan, prompt, timeout, quiet=None, raw=None, raw_bytes=None):
     """Read one frame, preserving wire bytes while interpreting pager controls."""
     quiet = QUIET_S if quiet is None else quiet
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
@@ -234,19 +234,14 @@ def read_until_prompt(chan, prompt, timeout, quiet=None, raw=None, raw_bytes=Non
     prefix_chunks = []
     tail_buf = ""
     end = time.monotonic() + timeout
-    received = 0
     seen_at = None
     eof = False
     while time.monotonic() < end:
         if chan.recv_ready():
-            budget = 65535 if max_wire_bytes is None else min(65535, max_wire_bytes + 1 - received)
-            data = chan.recv(budget)
+            data = chan.recv(65535)
             if not data:
                 eof = True
                 break
-            received += len(data)
-            if max_wire_bytes is not None and received > max_wire_bytes:
-                return "", False
             if raw_bytes is not None:
                 raw_bytes.append(data)
             text = decoder.decode(data)
@@ -322,7 +317,7 @@ def _response_lines(command, frame, prompt, complete):
     while start < len(lines) and not lines[start]:
         start += 1
     lines = lines[start:]
-    if not lines or len(lines) > 32 or any("\ufffd" in s for s in lines):
+    if not lines or any("\ufffd" in s for s in lines):
         return None
     return lines
 
@@ -506,8 +501,7 @@ def op_probe(req):
             notes.append("paging not switched off ('no page' was not accepted); "
                          "output is read page by page")
         chan.send(cmd + "\n")
-        limits = {"max_wire_bytes": 8192} if cmd.startswith('curl "file://') else {}
-        out, complete = read_until_prompt(chan, prompt, COMMAND_WAIT_S, raw_bytes=wire_bytes, **limits)
+        out, complete = read_until_prompt(chan, prompt, COMMAND_WAIT_S, raw_bytes=wire_bytes)
         if req.get("apv_src") and _SHOW_LINE.match(cmd) and _is_caret_error(out, cmd, prompt):
             # The command may belong to a higher CLI level than the login lands in (CLI_LEVEL_ENGINEER).
             retried = _retry_at_higher_level(chan, prompt, cmd, req["apv_src"], notes)
@@ -771,10 +765,8 @@ def op_host_probe(req):
         chan = transport.open_session(timeout=10)
         chan.settimeout(25)
         chan.exec_command(cmd)
-        max_bytes = 262144
         chunks = []
         err_chunks = []
-        total = 0
         truncated = False
         deadline = time.monotonic() + 25.0
         while time.monotonic() < deadline:
@@ -783,21 +775,12 @@ def op_host_probe(req):
                 data = chan.recv(65536)
                 if data:
                     got = True
-                    if total + len(data) > max_bytes:
-                        chunks.append(data[:max(0, max_bytes - total)])
-                        truncated = True
-                        break
                     chunks.append(data)
-                    total += len(data)
             if chan.recv_stderr_ready():
                 edata = chan.recv_stderr(65536)
                 if edata:
                     got = True
-                    if total + len(edata) <= max_bytes:
-                        err_chunks.append(edata)
-                        total += len(edata)
-                    else:
-                        truncated = True
+                    err_chunks.append(edata)
             if chan.exit_status_ready() and not chan.recv_ready() and not chan.recv_stderr_ready():
                 break
             if not got:

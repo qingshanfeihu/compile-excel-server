@@ -149,7 +149,7 @@ def _services(raw: Any) -> tuple[dict[str, Any], ...]:
         service = {"host": host, "ip": ip, "proto": proto, "port": port, "note": note}
         if "name" in item:
             name = _safe(item["name"], f"{where}.name")
-            if not re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", name) or any(s.get("name") == name for s in out):
+            if not re.fullmatch(r"[a-z][a-z0-9_.-]*", name) or any(s.get("name") == name for s in out):
                 raise ConfigError(f"{where}.name 必须是唯一的服务名")
             service["name"] = name
         if "device_index" in item:
@@ -169,7 +169,7 @@ def _services(raw: Any) -> tuple[dict[str, Any], ...]:
         if "probe_path" in item:
             path = item["probe_path"]
             if (proto not in ("https", "http") or "name" not in service or "file" in item or
-                    not isinstance(path, str) or not re.fullmatch(r"/[a-zA-Z0-9._/-]{1,511}", path) or
+                    not isinstance(path, str) or not re.fullmatch(r"/[a-zA-Z0-9._/-]+", path) or
                     any(p in (".", "..", "") for p in path[1:].split("/"))):
                 raise ConfigError(f"{where}.probe_path 须为命名 HTTP 服务的检查路径，不能同时指定文件")
             service["probe_path"] = path
@@ -179,14 +179,14 @@ def _services(raw: Any) -> tuple[dict[str, Any], ...]:
             raise ConfigError(f"{where}.proto={proto!r} 需要文件 file 和本地认证引用 auth_ref")
         if "auth_ref" in item:
             if ("name" not in service or proto not in ("https", "scp", "sftp", "ftp", "ftps") or
-                    not re.fullmatch(r"vault:[a-zA-Z0-9_.-]{1,100}", str(item["auth_ref"]))):
+                    not re.fullmatch(r"vault:[a-zA-Z0-9_.-]+", str(item["auth_ref"]))):
                 raise ConfigError(f"{where}.auth_ref 只接受已命名的 HTTPS、SCP、SFTP、FTP 或 FTPS 服务的本地凭据引用")
             service["auth_ref"] = item["auth_ref"]
         if "file" in item:
             file = item["file"]
             if ("name" not in service or proto not in ("http", "https", "file", "scp", "sftp", "tftp", "ftp", "ftps") or not isinstance(file, dict)
                     or set(file) != {"path", "bytes", "sha256"} or not isinstance(file["path"], str)
-                    or not re.fullmatch(r"/[A-Za-z0-9_./~-]{1,511}", file["path"])
+                    or not re.fullmatch(r"/[A-Za-z0-9_./~-]+", file["path"])
                     or ".." in file["path"].split("/") or file["path"].startswith("//")
                     or type(file["bytes"]) is not int or not 0 <= file["bytes"] <= 2**53 - 1
                     or not re.fullmatch("[a-f0-9]{64}", str(file["sha256"]))):
@@ -204,7 +204,7 @@ def _services(raw: Any) -> tuple[dict[str, Any], ...]:
                 raise ConfigError(f"{where}.upstream 必须是字符串")
             if not service.get("provisioned_in_task"):
                 raise ConfigError(f"{where}.upstream 仅可用于 provisioned_in_task = true 的服务")
-            if not re.fullmatch(r"[a-z][a-z0-9_.-]{0,63}", upstream):
+            if not re.fullmatch(r"[a-z][a-z0-9_.-]*", upstream):
                 raise ConfigError(f"{where}.upstream 必须是非空的已登记服务名")
             service["upstream"] = upstream
         if service.get("provisioned_in_task") and "upstream" not in service:
@@ -263,7 +263,7 @@ def load(path: Path) -> GatewayConfig:
     image_sha256 = upgrade.get("image_sha256", {})
     if "image_sha256" in upgrade and (
         not image_source or not isinstance(image_sha256, dict) or not image_sha256 or
-        any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,200}\.(click|array)", name) or ".." in name
+        any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*\.(click|array)", name) or ".." in name
             or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
             for name, digest in image_sha256.items())
     ):
@@ -275,7 +275,7 @@ def load(path: Path) -> GatewayConfig:
                 or not isinstance(spec["image"], str) or spec["image"] not in image_sha256
                 or not isinstance(spec["builds"], list) or not isinstance(spec["scripts"], list)
                 or len(spec["builds"]) != len(spec["scripts"]) or not spec["builds"]
-                or any(not isinstance(b, str) or not re.fullmatch(r"[a-zA-Z0-9_]{1,200}", b) for b in spec["builds"])
+                or any(not isinstance(b, str) or not re.fullmatch(r"[a-zA-Z0-9_]+", b) for b in spec["builds"])
                 or any(not isinstance(pin, str) or not re.fullmatch(r"[a-f0-9]{64}", pin)
                        for pin in [*spec["scripts"], spec["request_sha256"]])):
             raise ConfigError("upgrade.recovery 需要已登记摘要的镜像、逐台构建、同序脚本摘要和请求摘要")

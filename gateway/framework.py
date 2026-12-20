@@ -583,7 +583,7 @@ SESSION_MAX_CHARS = 12000
 _REPR_STRING = r"""(?:'(?:[^'\\\r\n]|\\.)*'|"(?:[^"\\\r\n]|\\.)*")"""
 _READ_TIMEOUT = re.compile(
     rf"\[IST_READ_UNTIL_TIMEOUT\] expected=(?P<expected>{_REPR_STRING}) "
-    rf"timeout=(?P<seconds>\d{{1,8}}(?:\.\d{{1,6}})?) cmd=(?P<command>{_REPR_STRING}|None)")
+    rf"timeout=(?P<seconds>\d+(?:\.\d+)?) cmd=(?P<command>{_REPR_STRING}|None)")
 
 
 def install_read_timeouts(sessions: dict[str, str]) -> list[dict[str, Any]]:
@@ -694,7 +694,7 @@ def _file_frame(command: str, reply: dict[str, Any]) -> dict[str, Any] | None:
     """Accept a complete byte frame only. Terminal text is not a file digest."""
     import base64
     import hashlib
-    match = re.fullmatch(r'curl "file://(/[A-Za-z0-9_./-]{1,150})(?: --silent --show-error --max-filesize 4096)?"', command)
+    match = re.fullmatch(r'curl "file://(/[A-Za-z0-9_./-]+)"', command)
     if (not match or reply.get("command") != command or not reply.get("reached_device") or
             any(reply.get(k) for k in ("error", "truncated", "syntax_error", "authentication_failed"))):
         return None
@@ -704,7 +704,7 @@ def _file_frame(command: str, reply: dict[str, Any]) -> dict[str, Any] | None:
         return None
     # Only a payload with an unambiguous boundary can be compared. Discard terminal
     # translations instead of reconstructing missing bytes or trimming whitespace.
-    frame = re.fullmatch(re.escape(command.encode("ascii")) + rb"\r?\n([^\x00\r\x1b]{1,4096}?)\r\n[A-Za-z0-9_.-]+#[ \t]*", raw)
+    frame = re.fullmatch(re.escape(command.encode("ascii")) + rb"\r?\n([^\x00\r\x1b]+?)\r\n[A-Za-z0-9_.-]+#[ \t]*", raw)
     if not frame or frame[1].startswith(b"curl: ("):
         return None
     return {"path": match[1], "bytes": len(frame[1]), "sha256": hashlib.sha256(frame[1]).hexdigest()}
@@ -786,7 +786,7 @@ def probe(cfg: GatewayConfig, command: str, build: str, device_index: int) -> di
                         re.fullmatch("[0-9a-f]{64}", checksum)):
                     result["response_sha256"] = checksum
                     lines = reply.get("response_lines")
-                    if (isinstance(lines, list) and 0 < len(lines) <= 32 and
+                    if (isinstance(lines, list) and lines and
                             all(isinstance(x, str) and re.fullmatch("[0-9a-f]{64}", x) for x in lines)):
                         result["response_lines"] = lines
                 observation = _file_frame(command, reply)
