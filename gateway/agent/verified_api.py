@@ -23,7 +23,7 @@ class ApiReply:
 
 class ApiUnavailable(RuntimeError):
     def __init__(self):
-        super().__init__('接口调用或执行身份缺少可核对的回执')
+        super().__init__('the API call or the execution identity has no receipt that can be checked')
 
 
 def classify(reply, *, request_id, workbook, item, row, context, command_sha256,

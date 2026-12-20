@@ -223,7 +223,7 @@ def freeze(data: bytes) -> FrozenCase:
             ws, layout = resolve_execution_sheet(wb, allow_legacy=False)
             if ws["B1"].value == "ist.excel.runtime@2" or "执行要求" in wb.sheetnames or ws["H1"].value:
                 if not callable(verify_execution_requirements):
-                    raise GateError(["当前执行器没有认证工作簿的运行协议"])
+                    raise GateError(["this executor has not certified the workbook's run protocol"])
                 managed = verify_execution_requirements(wb, ws, layout.header_row)
         except Exception as exc:  # noqa: BLE001
             raise GateError([f"execution sheet does not satisfy the Excel contract: {exc}"]) \

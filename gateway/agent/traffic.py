@@ -40,7 +40,7 @@ def capture_request(provider, *, item, row, correlation, device, expected_flow=N
     if expected_flow is not None:
         target = provider.target(item, row)
         if type(target) is not Traffic or target.digest() != expected_flow:
-            raise ValueError('抓包范围与本次要求不符')
+            raise ValueError('the capture scope differs from this request')
     capture = provider.open_capture(item=item, row=row, correlation=correlation)
     try:
         capture.start()
@@ -49,7 +49,7 @@ def capture_request(provider, *, item, row, correlation, device, expected_flow=N
         try:
             saved = capture.stop_and_save()
             if saved.correlation != correlation or saved.item != item or saved.row != row:
-                raise ValueError('抓包与本次调用不符')
+                raise ValueError('the capture does not belong to this call')
             stored = provider.record_capture(saved)
             if stored is True and getattr(saved, 'stopped', None) is True:
                 facts['capture_stopped'] = True

@@ -16,7 +16,7 @@ from typing import FrozenSet, Optional
 
 class Unverified(RuntimeError):
     def __init__(self):
-        super().__init__('本次任务的执行身份或恢复结果未核实')
+        super().__init__('the execution identity or the recovery result of this task is not verified')
 
 
 def require(condition):
