@@ -20,7 +20,7 @@ import re
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 
 from . import console, framework, gates
 from .requirements import read_service, valid_upstream_target
@@ -567,6 +567,55 @@ class RedactionUnavailable(ToolError):
     """No successful framework literal scan exists; no device text may escape."""
 
 
+class ProbeTarget(NamedTuple):
+    """What a probe_show request names: a device, or a bed host. A host outside framework.BED_HOST_ORDER has no
+    index."""
+    kind: str                 # "device" or "host"
+    index: int | None
+    host: str | None
+
+
+def _target_at(device_count: int, index: int) -> str:
+    seats = framework.host_seats(device_count)
+    if index < device_count:
+        return f"device {index}"
+    return f"bed host {seats[index]!r}" if index in seats else "no target"
+
+
+def probe_target(device_count: int, index: int | None, host: Any) -> ProbeTarget:
+    """The target of a probe_show request on a bed with this many devices.
+
+    The devices keep the indexes 0 to device_count - 1 and the hosts of framework.BED_HOST_ORDER follow them, so an
+    index means one thing on a given bed; a host name means the same on every bed. A request that gives both must
+    name the same target: that is what catches a seat registered by number for a bed with another number of devices
+    (with three devices index 3 is clientc, with two it is clientd), which would otherwise read another host than
+    the one named. Only the fixed order is known here: whether the conf declares the host is checked once the
+    caller holds the lease (framework.host_probe)."""
+    seats = framework.host_seats(device_count)
+    if host is None:
+        wanted = 0 if index is None else index
+        if wanted < device_count:
+            return ProbeTarget("device", wanted, None)
+        if wanted in seats:
+            return ProbeTarget("host", wanted, seats[wanted])
+        allowed = ([f"0-{device_count - 1} (devices)"] if device_count else []) + \
+                  [f"{device_count}-{device_count + len(seats) - 1} (bed hosts)"]
+        raise ToolError(f"device_index {wanted} is not a target of this bed; allowed: {' or '.join(allowed)}")
+    if not isinstance(host, str):
+        raise ToolError(f"host must be a string, the name of a bed host; received a {type(host).__name__}")
+    seat = next((i for i, name in seats.items() if name == host), None)
+    if index is not None and index != seat:
+        if seat is None:
+            raise ToolError(f"device_index {index} cannot go with host {host!r}: this host is not one of "
+                            f"{', '.join(framework.BED_HOST_ORDER)}, so it has no device_index; "
+                            f"allowed: host {host!r} alone")
+        raise ToolError(f"device_index {index} and host {host!r} name different targets: on this bed (device_count "
+                        f"{device_count}) host {host!r} is device_index {seat} and device_index {index} is "
+                        f"{_target_at(device_count, index)}; allowed: device_index {seat} with host {host!r}, "
+                        f"or either one alone")
+    return ProbeTarget("host", seat, host)
+
+
 def mysql_safe_build(raw: str) -> str:
     """同 InfoTest bed.mysql_safe_build：设备自述的完整版本 → 执行构建名。"""
     s = _MYSQL_UNSAFE_RE.sub("_", str(raw or "")).strip("_")
@@ -609,7 +658,11 @@ TOOL_SPECS: list[dict[str, Any]] = [
                     "device_count is how many devices the framework conf lists (APV_0 .. "
                     "APV_<device_count-1>); a case can only use those. conf.device_ips gives "
                     "their management IPs in conf order (conf.device_names their names when the "
-                    "conf names them); the conf field is absent when the conf cannot be read. "
+                    "conf names them); conf.hosts lists the bed hosts the conf [env] section declares, each as "
+                    "{name, device_index}, where device_index is the index probe_show reads that host at (the "
+                    "first host follows the last device) and is absent for a host outside the fixed order; the "
+                    "conf field is absent when the conf cannot be read. device_builds has one row per device "
+                    "read: device_index, build and, when the conf names the device, device_name. "
                     "Pass device_build (the build your cases were compiled for): a different build "
                     "is refused; without it the result says build_checked=false. "
                     "Read-only; needs your lease.",
@@ -680,23 +733,44 @@ TOOL_SPECS: list[dict[str, Any]] = [
      "input_schema": _schema({"task_id": {"type": "string"}}, ["task_id"])},
     {"name": "probe_show", "scope": "jumphost:run", "read_only": True,
      "description": "Run one read-only command on a device or on a bed host and return its output. "
-                    "device_index selects the target (default 0). An index inside the framework conf's "
-                    "device list is an APV device: one line starting with show or get; arguments use "
-                    "letters, digits, spaces and _ . , : / @ % + = * \" ' - "
+                    "Pick the target with device_index, with host, or with both; both must name the same "
+                    "target, otherwise the call is refused and nothing is sent. "
+                    "device_index (default 0) numbers the devices of the framework conf from 0, and the bed "
+                    "hosts follow the last device in this fixed order: clientc, clientd, cliente, routera, "
+                    "routerb, server213, server231, server232. A device keeps its index whatever the hosts "
+                    "are, and the first host's index is the number of devices: with 2 devices clientc is 2 "
+                    "and server232 is 9, with 3 devices clientc is 3 and server232 is 10. host names a bed "
+                    "host and does not depend on the number of devices: one of those eight names, or another "
+                    "name that the [env] section of the framework conf declares (such a host has no "
+                    "device_index, so give host alone). env_prepare lists the declared hosts with their "
+                    "indexes in conf.hosts. The answer says what was read: device_index (none for a host outside "
+                    "the eight), host for a bed host, device_name for a device the conf names. "
+                    "A device (an index below the number of devices): one line starting with show or get; "
+                    "arguments use letters, digits, spaces and _ . , : / @ % + = * \" ' - "
                     "only (no pipes, ';', '&', '$', backticks, redirection or control characters). "
                     "When the device refuses a show command at its current CLI level (it answers only "
                     "with a caret) and the framework carries its engineer-mode helper, the gateway "
                     "repeats the command in engineer mode, then in config mode, and names the mode "
-                    "that answered in note. An index from 2 to 9 beyond the devices is a bed "
-                    "host (2 clientc, 3 clientd, 4 cliente, 5 routera, 6 routerb, 7 server213, "
-                    "8 server231, 9 server232): one read-only Linux line from a fixed list of reading "
+                    "that answered in note. "
+                    "A bed host: one read-only Linux line from a fixed list of reading "
                     "programs (cat, grep, ls, ss, ip addr show, ...), "
                     "joined only by pipes, ';' and '&&'; no redirection except 2>&1, no substitution, "
                     "no options that write or act on the host. truncated=true means the output may be incomplete. "
                     "Needs your lease.",
      "input_schema": _schema({**LEASE_PROPS,
                               "command": {"type": "string"},
-                              "device_index": {"type": "integer", "minimum": 0}},
+                              "device_index": {"type": "integer", "minimum": 0,
+                                               "description": "Target number, default 0: devices are 0, 1, ... and "
+                                                              "the bed hosts follow the last device in the fixed "
+                                                              "order of the tool description. With host given, it "
+                                                              "must be that host's index."},
+                              "host": {"type": "string",
+                                       "description": "Name of a bed host: clientc, clientd, cliente, routera, "
+                                                      "routerb, server213, server231, server232, or another name "
+                                                      "the [env] section of the framework conf declares. It does "
+                                                      "not depend on the number of devices. With device_index "
+                                                      "given, it must be that index's host (3 devices: host "
+                                                      "clientc is device_index 3)."}},
                              ["lease_id", "token", "command"])},
     {"name": "bed_topology", "scope": "jumphost:run", "read_only": True,
      "description": "Network facts of this bed (network_topology.json, InfoTest layout): every "
@@ -1173,6 +1247,7 @@ class Gateway:
         add("framework_files", (cfg.apv_src / "lib" / "test_xlsx.py").is_file()
             and cfg.py38.is_file(), f"apv_src={cfg.apv_src.name}, py38={cfg.py38.name}")
         conf: dict[str, Any] | None = None
+        names: list[str] = []
         try:
             parser = framework.read_conf(cfg)
             ips = framework.device_ips(parser)
@@ -1185,6 +1260,10 @@ class Gateway:
             names = framework.device_names(parser)
             if names:
                 conf["device_names"] = names
+            # The hosts [env] declares, each with the device_index probe_show reads it at; none declared, no key.
+            hosts = framework.host_listing(parser, len(ips))
+            if hosts:
+                conf["hosts"] = hosts
         except framework.FrameworkError as exc:
             add("framework_conf", False, str(exc))
             ips = []
@@ -1226,7 +1305,8 @@ class Gateway:
                                 re.compile(str(probe_spec["extract"])).search(out["output"], match.end())):
                             match = None
                         observed = mysql_safe_build(match.group(1).strip()) if match else None
-                        builds.append({"device_index": index, "build": observed})
+                        builds.append({"device_index": index, "build": observed,
+                                       **({"device_name": names[index]} if index < len(names) else {})})
                         if not observed:
                             add("device_build", False, out.get("error") or "build not found in output")
                             break
@@ -1483,31 +1563,26 @@ class Gateway:
     def probe_show(self, caller: Caller, args: dict[str, Any]) -> dict[str, Any]:
         command = str(args.get("command") or "")
         stripped = command.strip()
+        given = args.get("device_index")
         try:
-            index = int(args.get("device_index") or 0)
+            index = None if given is None else int(given or 0)
         except (TypeError, ValueError):
             raise ToolError("device_index must be a non-negative integer") from None
-        if index < 0:
+        if index is not None and index < 0:
             raise ToolError("device_index must be a non-negative integer")
-        # The conf decides what an index means: its devices keep their indexes, and the bed hosts are the fixed
-        # indexes beyond them. A device is never shadowed by a host, and a host line never reaches a device.
+        # The conf decides what an index means: its devices keep their indexes, and the bed hosts follow them in a
+        # fixed order. A device is never shadowed by a host, and a host line never reaches a device.
         try:
-            device_count = len(framework.device_ips(framework.read_conf(self.cfg)))
+            parser = framework.read_conf(self.cfg)
+            device_count = len(framework.device_ips(parser))
         except framework.FrameworkError:
             # Without the conf an index cannot be told apart. The lease is checked first, as for every other refusal
             # of this tool, so that a caller who does not hold it is told nothing about the bed.
             self._lease(caller, args)
             self._set_stage("probe")
             raise
-        host = None
-        if index >= device_count:
-            host = framework.HOST_PROBE_MAP.get(index)
-            if host is None:
-                hosts = sorted(i for i in framework.HOST_PROBE_MAP if i >= device_count)
-                allowed = ([f"0-{device_count - 1} (devices)"] if device_count else []) + \
-                          ([f"{hosts[0]}-{hosts[-1]} (bed hosts)"] if hosts else [])
-                raise ToolError(f"device_index {index} is not a target of this bed; allowed: {' or '.join(allowed)}")
-        if host is None:
+        target = probe_target(device_count, index, args.get("host"))
+        if target.kind == "device":
             if (_CONTROL_RE.search(command) or not _PROBE_RE.match(stripped)
                     or command.count('"') % 2 or command.count("'") % 2):
                 raise ToolError("probe_show takes one read-only line starting with show/get "
@@ -1526,13 +1601,24 @@ class Gateway:
             self._set_stage('probe')
             # A bed host is read with the framework's own host credentials, not a device login, so a refused
             # device login does not block it.
-            result = (self._device_probe(stripped, index) if host is None
-                      else framework.host_probe(self.cfg, stripped, index))
+            result = (self._device_probe(stripped, target.index) if target.kind == "device"
+                      else framework.host_probe(self.cfg, stripped, target.host, target.index))
         self._set_stage("probe")
         self._progress.reached = bool(result.get("reached_device"))
         if "error" in result:
             raise ToolError(f"probe failed: {result['error']}")
-        return result
+        # The answer says which target was read, taken from the resolved target and not from what the agent echoed, so
+        # that a caller can check it against the one it meant.
+        answer = dict(result)
+        if target.index is not None:
+            answer["device_index"] = target.index
+        if target.kind == "device":
+            names = framework.device_names(parser)
+            if target.index < len(names):
+                answer["device_name"] = names[target.index]
+        else:
+            answer["host"] = target.host
+        return answer
 
     def bed_topology(self, caller: Caller, args: dict[str, Any]) -> dict[str, Any]:
         from . import bed

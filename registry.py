@@ -162,6 +162,31 @@ def compute_bundle_id(build: str, entries: Iterable[dict[str, Any]]) -> str:
     return hashlib.sha256(_canonical({"build": build, "entries": rows})).hexdigest()
 
 
+def _variable_limit(conn: sqlite3.Connection) -> int:
+    """How many variables one statement on this connection may hold. A statement with more fails with
+    sqlite3.OperationalError (too many SQL variables), whatever the size of its data. SQLite's default is 32766
+    from 3.32.0 and 999 before; a build can change it and Connection.setlimit lowers it. Python 3.11 and later
+    report the limit of the connection. An older Python cannot, and then 999 is used, the default SQLite documents
+    for every release before 3.32.0 (https://www.sqlite.org/limits.html): too small a number costs only more
+    statements."""
+    if not hasattr(conn, "getlimit"):
+        return 999
+    return conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+
+
+def _known_blobs(conn: sqlite3.Connection, shas: list[str]) -> dict[str, sqlite3.Row]:
+    """The rows (sha256, bytes) of the registered blobs among shas, by sha256. A manifest can name more blobs
+    than one statement may hold variables, so they are asked in as many statements as that limit needs."""
+    step = _variable_limit(conn)
+    known: dict[str, sqlite3.Row] = {}
+    for start in range(0, len(shas), step):
+        batch = shas[start:start + step]
+        for row in conn.execute("SELECT sha256, bytes FROM blobs WHERE sha256 IN (%s)"
+                                % ",".join("?" * len(batch)), batch):
+            known[row["sha256"]] = row
+    return known
+
+
 class Registry:
     def __init__(self, root: Path, stable_kinds: Iterable[str] | None = None):
         self.root = Path(root)
@@ -308,9 +333,7 @@ class Registry:
         source_json = _json_text(source or {}, "source")
         meta_json = [_json_text(e["meta"], f"{e['path']}: meta") for e in normalized]
         with self._conn() as conn:
-            known = {row["sha256"]: row for row in conn.execute(
-                "SELECT sha256, bytes FROM blobs WHERE sha256 IN (%s)"
-                % ",".join("?" * len(normalized)), [e["sha256"] for e in normalized])}
+            known = _known_blobs(conn, [e["sha256"] for e in normalized])
         missing = sorted({e["sha256"] for e in normalized if e["sha256"] not in known})
         if missing:
             raise RegistryError("这些 blob 还没上传：" + ", ".join(missing))

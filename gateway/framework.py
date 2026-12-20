@@ -710,31 +710,48 @@ def _file_frame(command: str, reply: dict[str, Any]) -> dict[str, Any] | None:
     return {"path": match[1], "bytes": len(frame[1]), "sha256": hashlib.sha256(frame[1]).hexdigest()}
 
 
-# The bed hosts a probe_show can read, by the device_index that follows the devices. The names are the keys of
-# the framework conf's [env] section.
-HOST_PROBE_MAP: dict[int, str] = {
-    2: "clientc",
-    3: "clientd",
-    4: "cliente",
-    5: "routera",
-    6: "routerb",
-    7: "server213",
-    8: "server231",
-    9: "server232",
-}
+# The bed hosts that have a device_index, in the order their indexes follow the devices: the first host's index is
+# the number of devices, so a device never changes its index (two devices: hosts 2-9; three devices: hosts 3-10).
+# The names are the keys of the framework conf's [env] section. A host the conf declares beyond these has a name and
+# no index.
+BED_HOST_ORDER: tuple[str, ...] = (
+    "clientc", "clientd", "cliente", "routera", "routerb", "server213", "server231", "server232",
+)
 
 
-def host_probe(cfg: GatewayConfig, command: str, device_index: int) -> dict[str, Any]:
+def host_seats(device_count: int) -> dict[int, str]:
+    """The device_index of each host of BED_HOST_ORDER on a bed with this many devices."""
+    return {device_count + position: name for position, name in enumerate(BED_HOST_ORDER)}
+
+
+def declared_hosts(parser: configparser.ConfigParser) -> list[str]:
+    """The hosts the framework conf's [env] section declares with an address: those of BED_HOST_ORDER in its order,
+    then the others in conf order. [env] is also where bed_topology finds the hosts it logs into."""
+    if not parser.has_section("env"):
+        return []
+    named = [name for name, value in parser.items("env") if value.strip()]
+    return [name for name in BED_HOST_ORDER if name in named] + [name for name in named if name not in BED_HOST_ORDER]
+
+
+def host_listing(parser: configparser.ConfigParser, device_count: int) -> list[dict[str, Any]]:
+    """The declared hosts as env_prepare reports them: the name, and the device_index it has on this bed unless it is
+    outside BED_HOST_ORDER."""
+    seat_of = {name: index for index, name in host_seats(device_count).items()}
+    return [{"device_index": seat_of[name], "name": name} if name in seat_of else {"name": name}
+            for name in declared_hosts(parser)]
+
+
+def host_probe(cfg: GatewayConfig, command: str, host_key: str, device_index: int | None = None) -> dict[str, Any]:
     """Run one read-only Linux line on a bed host through the agent, with the host key pinned.
 
-    The caller has already checked the line against its read-only allow-list; the agent logs in with the
-    framework's own host credentials and never sends them anywhere else."""
-    host_key = HOST_PROBE_MAP.get(device_index)
-    if host_key is None:
-        raise FrameworkError(f"device_index {device_index} is not a bed host")
+    The caller has already checked the line against its read-only allow-list and resolved the host; the agent logs
+    in with the framework's own host credentials and never sends them anywhere else."""
     parser = read_conf(cfg)
-    if not parser.has_option("env", host_key):
-        raise FrameworkError(f"host {host_key} (device_index {device_index}) is not in framework conf [env]")
+    declared = declared_hosts(parser)
+    if host_key not in declared:
+        seat = "" if device_index is None else f" (device_index {device_index})"
+        raise FrameworkError(f"host {host_key!r}{seat} is not in framework conf [env]; "
+                             f"the conf declares: {', '.join(declared) if declared else 'no hosts'}")
     ip = parser.get("env", host_key).strip()
     reply = agent_call(cfg, {"op": "host_probe", "host": host_key, "ip": ip, "command": command,
                              "apv_src": str(cfg.apv_src),

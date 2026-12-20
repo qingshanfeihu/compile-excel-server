@@ -3,7 +3,8 @@
 覆盖：发布闭环（client_credentials → PUT blob → POST 包 → candidate → 切 stable → 下载）、
 哈希不符拒收、引用缺失与路径越界拒收、自检不过不能进 stable、同内容重复发布是空操作（不动通道）、
 切通道带 expect、stable 的服务端 kind 下限、非有限数拒收、scope 校验、旧目录导入不覆盖导入器
-发布的 stable/candidate、旧版下载按 device_build、全量复核与带宽限期的垃圾回收、import-dir 按路径叠加。
+发布的 stable/candidate、旧版下载按 device_build、全量复核与带宽限期的垃圾回收、import-dir 按路径叠加、
+清单的条目比一条语句允许的变量个数多。
 """
 
 from __future__ import annotations
@@ -12,9 +13,11 @@ import base64
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -468,3 +471,34 @@ def test_import_dir_overlays_per_path(env, tmp_path):
     kinds = [e["path"] for e in server.REGISTRY.bundle_manifest(replaced["bundle_id"])["entries"]
              if e["kind"] == "projections"]
     assert kinds == ["projections/capability_atlas.json"]
+
+
+# ── The number of entries of a manifest is not limited by the variables of one statement ──────────
+def test_a_manifest_with_more_entries_than_a_statement_has_variables_is_registered(env, monkeypatch):
+    """submit_bundle asks which of the named blobs are registered, one variable per entry. The engine refuses a
+    statement with more variables than the limit of its connection (sqlite3.OperationalError: too many SQL
+    variables; 32766 on SQLite 3.32 and later, 999 before). The limit of every connection the registry opens is
+    lowered here with the connection's own setlimit, so that the manifest above it stays small."""
+    server, client, _, pub = env
+    limit = 10  # not below 7, the variables of the statement that stores one entry
+    opened = server.REGISTRY._conn
+
+    @contextmanager
+    def lowered():
+        with opened() as conn:
+            conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, limit)
+            yield conn
+
+    monkeypatch.setattr(server.REGISTRY, "_conn", lowered)
+    pages = {f"spec/page-{i:02d}.md": ("spec", f"page {i}\n".encode() * (i + 1)) for i in range(30)}
+    files = {**FILES, **pages}
+    entries = _entries(client, pub, files)
+    assert len(entries) > 3 * limit
+
+    res = client.post("/v1/bundles", json={"build": "B7", "entries": entries}, headers=pub)
+    assert res.status_code == 201, res.text
+    assert res.json()["created"] is True and res.json()["checks"]["ok"] is True
+
+    stored = client.get("/v1/builds/B7/bundle", params={"channel": "candidate"}, headers=pub).json()
+    assert {e["path"]: (e["sha256"], e["bytes"]) for e in stored["entries"]} == {
+        e["path"]: (e["sha256"], len(files[e["path"]][1])) for e in entries}
