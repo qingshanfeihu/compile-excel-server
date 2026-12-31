@@ -1,5 +1,6 @@
-# systemd 单元样例：以框架用户（例如 test）身份运行网关。复制到 /etc/systemd/system/cexg.service，
-# 按实际路径改 ExecStart 与 User，然后 systemctl daemon-reload && systemctl enable --now cexg。
+# Sample systemd unit: run the gateway as the framework user (for example, test).
+# Copy to /etc/systemd/system/cexg.service, update ExecStart and User, then run
+# systemctl daemon-reload && systemctl enable --now cexg.
 [Unit]
 Description=compile-excel jumphost gateway (cexg)
 After=network.target
@@ -7,14 +8,15 @@ After=network.target
 [Service]
 User=test
 ExecStart=/home/test/.local/share/cexg/current/cexg/cexg serve --config /home/test/.config/cexg/gateway.toml
-# 网关因任何原因退出（包括被 kill 结束）都会在 3 秒后重新启动；要让它停着，用 systemctl stop cexg。
+# Restart 3s after any exit (including kill); use systemctl stop cexg to keep it stopped.
 Restart=always
 RestartSec=3
-# 上机的 runner（bash → timeout → pytest）是网关起的子进程，与网关同在一个 cgroup；默认的
-# KillMode=control-group 会在网关重启/升级时连带杀掉正在跑的用例。只停网关本身，runner 跑完照常
-# 写完成状态、放床锁；真死掉的 runner 由 case_status 报 lost。
+# The test-execution executor (bash -> timeout -> pytest) is a child process in the gateway's cgroup.
+# The default KillMode=control-group would kill active test runs during a gateway restart or upgrade.
+# Stop only the gateway process so the executor can finish, write its final state, and release the
+# test environment lock; truly dead executors are reported as lost by case_status.
 KillMode=process
-# 网关要用串口与框架目录，不需要别的系统权限
+# The gateway needs only the serial console and framework directory; grant no extra privileges.
 NoNewPrivileges=true
 
 [Install]

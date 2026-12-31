@@ -1,12 +1,15 @@
-"""网关的调用方只有一个：circle-hub 的 worker。它用静态密钥（Authorization: Bearer）证明自己，网关在本地
-比对密钥的 SHA-256，不回调任何服务端。
+"""The gateway has a single caller: the circle-hub worker. It authenticates with a static secret
+(Authorization: Bearer), and the gateway checks its SHA-256 locally without calling back to any server.
 
-- 密钥摘要文件只放密钥的 SHA-256（64 位十六进制一行），权限 0600；换密钥就是换文件内容，按 mtime 重读，
-  不用重启网关。
-- 可选的上一把运行密钥来自 previous_secret_sha256_file；与当前钥匙重叠，删除文件即撤下，
-  每次请求检查，不用重启；不因此授予管理权限。
-- 可选的管理密钥另外带 jumphost:admin（init_device 用）；hub 只在设备初始化时拿它来调用。
-- 调用方可以带 X-Circle-Hub-Actor 头说明替谁执行：它只进审计和租约持有人，不参与授权——授权是 hub 的事。
+- The digest file stores only the secret's SHA-256 (one 64-char hex line), mode 0600. Rotate by
+  replacing the file contents; it reloads on mtime change without restarting the gateway.
+- An optional previous run key comes from previous_secret_sha256_file. It overlaps the current
+  key, is revoked immediately when deleted, is checked on every request without a restart, and
+  does not grant admin scope.
+- An optional admin key also carries jumphost:admin (for init_device); the hub uses it only for
+  device initialization.
+- The caller may send X-Circle-Hub-Actor to name who it acts for. It goes into audit logs and
+  lease holders only; authorization stays on the hub.
 """
 
 from __future__ import annotations
@@ -24,16 +27,16 @@ from .config import GatewayConfig
 ACTOR_HEADER = "X-Circle-Hub-Actor"
 RUN_SCOPES = frozenset({"jumphost:run"})
 ADMIN_SCOPES = frozenset({"jumphost:run", "jumphost:admin"})
-_HEX64 = re.compile(r"^[0-9a-f]{64}$")
-_ACTOR = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@/-]{0,127}$")
+_HEX64 = re.compile(r"^[0-9a-f]{64}\Z")
+_ACTOR = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@/-]{0,127}\Z")
 
 
 class AuthError(RuntimeError):
-    """密钥摘要文件缺失、权限不对或内容不是 SHA-256：网关自己的配置问题，回 503，不回 401。"""
+    """Secret digest file is missing, has wrong permissions, or is not a SHA-256: gateway config error (503, not 401)."""
 
 
 class ActorError(ValueError):
-    """X-Circle-Hub-Actor 不是合法的主体名。"""
+    """X-Circle-Hub-Actor is not a valid subject name."""
 
 
 @dataclass
@@ -47,7 +50,7 @@ def secret_digest(secret: str) -> str:
 
 
 class SecretFile:
-    """按 mtime 缓存的密钥摘要文件。"""
+    """Secret digest file cached by file stat metadata."""
 
     def __init__(self, path: Path, *, optional: bool = False):
         self.path = Path(path)
@@ -85,7 +88,7 @@ class SecretFile:
 
 
 def check_secret_file(path: Path) -> dict[str, Any]:
-    """cexg check 用：文件在、0600、内容是 SHA-256。不打印任何内容。"""
+    """For cexg check: verify the file exists, has mode 0600, and contains a SHA-256. Prints no contents."""
     try:
         SecretFile(path).digest()
     except AuthError as exc:
@@ -107,7 +110,7 @@ class StaticSecretAuth:
                    cfg.hub_previous_secret_file)
 
     def caller(self, bearer: str | None, actor: str | None = None) -> Caller | None:
-        """Bearer 对得上就是 hub；对不上回 None（401）。两把密钥都比，不因第一把对上就省掉第二把。"""
+        """Return the hub Caller if the bearer matches; otherwise None (401). Compare every slot without short-circuiting."""
         if not bearer:
             return None
         presented = secret_digest(bearer)

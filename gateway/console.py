@@ -1,12 +1,12 @@
-"""串口初始化：网关进程里用 pty 直接起控制台命令（默认 `cu -s 9600 -l ttyS<n>`），不再 ssh 到本机，
-因此不需要本机口令。
+"""Serial-console initialization: spawns the console command directly via pty (default `cu -s 9600 -l ttyS<n>`)
+instead of SSHing to localhost, so no local password is needed.
 
-与 InfoTest tools.init_device 的区别：
-- 设备命令全部来自 gateway.toml 的 init_device.commands（占位符 {idx} {port1} {port2} {port3}），
-  代码里不写任何设备命令；
-- 每一步都要等到配置模式提示符，等不到就判这台设备失败并停在那一步（InfoTest 读不到提示符也照发下一条，
-  最后仍报 ok）；
-- 登录状态机沿用 InfoTest _ser_console_login 的分支，但每一步都核对提示符。
+Differences from InfoTest tools.init_device:
+- All device commands come from init_device.commands in gateway.toml (placeholders {idx} {port1} {port2} {port3});
+  no device command is hard-coded here.
+- Every step waits for the config-mode prompt and fails the device at that step if missing (InfoTest kept sending
+  the next command and still reported ok).
+- The login state machine follows InfoTest _ser_console_login branches, checking the prompt at every step.
 """
 
 from __future__ import annotations
@@ -22,6 +22,10 @@ from pathlib import Path
 from typing import Any
 
 CONFIG_PROMPT = r"\(config\)#"
+_DEVICE_ERROR_RE = re.compile(
+    r"(?:^|\r|\n)[ \t]*(?:\^+[ \t]*(?:\r|\n|\Z)|%\s*(?:invalid|unknown|ambiguous|incomplete|error|failed|denied|unrecognized)\b|error\s*:)",
+    re.I,
+)
 
 
 class ConsoleError(RuntimeError):
@@ -32,13 +36,14 @@ class Console:
     def __init__(self, argv: list[str]):
         self.argv = argv
         pid, fd = pty.fork()
-        if pid == 0:  # 子进程
+        if pid == 0:  # child process
             try:
                 os.execvp(argv[0], argv)
             finally:
                 os._exit(127)
         self.pid, self.fd = pid, fd
         self.buffer = ""
+        self.transcript: list[str] = []
 
     def send(self, text: str) -> None:
         os.write(self.fd, text.encode("utf-8"))
@@ -52,11 +57,13 @@ class Console:
             if match:
                 seen += self.buffer[:match.end()]
                 self.buffer = self.buffer[match.end():]
+                self.transcript.append(seen)
                 return True, seen
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 seen += self.buffer
                 self.buffer = ""
+                self.transcript.append(seen)
                 return False, seen
             ready, _, _ = select.select([self.fd], [], [], min(remaining, 0.2))
             if ready:
@@ -67,11 +74,12 @@ class Console:
                 if not chunk:
                     seen += self.buffer
                     self.buffer = ""
+                    self.transcript.append(seen)
                     return False, seen
-                self.buffer += chunk.decode("utf-8", errors="ignore")
+                self.buffer += chunk.decode("utf-8", errors="replace")
 
     def close(self, grace: float = 3.0) -> None:
-        """先 SIGTERM；grace 秒内不退（cu 卡在串口上常不理 TERM）就 SIGKILL，不让网关线程一直等。"""
+        """Send SIGTERM first; if it does not exit within grace seconds (cu stuck on a serial line often ignores TERM), send SIGKILL."""
         for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, grace)):
             try:
                 os.kill(self.pid, sig)
@@ -86,7 +94,7 @@ class Console:
 
 
 def _reaped(pid: int, timeout: float) -> bool:
-    """timeout 秒内等子进程退出并收尸；子进程已经不在也算。"""
+    """Wait up to timeout seconds for the child process to exit and be reaped; already exited counts as True."""
     deadline = time.monotonic() + timeout
     while True:
         try:
@@ -100,12 +108,16 @@ def _reaped(pid: int, timeout: float) -> bool:
         time.sleep(0.05)
 
 
-def console_holders(tty: str, proc_root: Path = Path("/proc")) -> list[int]:
-    """同一用户下占着这条串口线的 cu 进程：参数里恰好是这个设备（ttyS1 或 /dev/ttyS1），
-    不按子串认——ttyS1 不能连带 ttyS10–ttyS19。"""
-    found = []
+def inspect_console_holders(tty: str, proc_root: Path = Path("/proc")) -> tuple[list[dict[str, Any]], str | None]:
+    """Return same-user cu processes (pid and cmdline) holding this serial line: an argument must match the device exactly
+    (ttyS1 or /dev/ttyS1), not by substring so ttyS1 does not catch ttyS10-ttyS19. If proc_root cannot be read, return the error instead of an empty list."""
+    found: list[dict[str, Any]] = []
     uid = os.getuid()
-    for proc in proc_root.iterdir():
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError as exc:
+        return [], f"{type(exc).__name__}: {exc}"
+    for proc in entries:
         if not proc.name.isdigit() or int(proc.name) == os.getpid():
             continue
         try:
@@ -114,26 +126,60 @@ def console_holders(tty: str, proc_root: Path = Path("/proc")) -> list[int]:
             argv = (proc / "cmdline").read_bytes().split(b"\0")
         except OSError:
             continue
-        words = [a.decode("utf-8", "ignore") for a in argv if a]
+        words = [a.decode("utf-8", "replace") for a in argv if a]
         if not words or os.path.basename(words[0]) != "cu":
             continue
-        # -l ttyS1、-lttyS1、--line=ttyS1 三种写法取出的设备名都要与目标完全相同
+        # Match the device name exactly across -l ttyS1, -lttyS1, and --line=ttyS1
         values = set(words[1:]) | {w[2:] for w in words[1:] if w.startswith("-l")} \
             | {w.split("=", 1)[1] for w in words[1:] if "=" in w}
         if values & {tty, f"/dev/{tty}"}:
-            found.append(int(proc.name))
-    return found
+            found.append({"pid": int(proc.name), "cmdline": " ".join(words)})
+    found.sort(key=lambda item: item["pid"])
+    return found, None
 
 
-def _kill_console_holders(tty: str) -> list[int]:
-    killed = []
-    for pid in console_holders(tty):
+def console_holders(tty: str, proc_root: Path = Path("/proc")) -> list[int]:
+    """Return PIDs of this user's cu processes holding the exact tty device."""
+    holders, _ = inspect_console_holders(tty, proc_root)
+    return [item["pid"] for item in holders]
+
+
+def _kill_listed_holders(
+    tty: str,
+    allowed_holders: list[dict[str, Any]] | None,
+    proc_root: Path = Path("/proc"),
+    *,
+    holders_error: str | None = None,
+) -> tuple[bool, list[dict[str, Any]], str]:
+    """Kill only holders that match the prepare plan (pid and cmdline). Stop without killing unlisted ones."""
+    current, err = inspect_console_holders(tty, proc_root)
+    if err is not None:
+        return False, [], f"line in use; cannot read holding processes ({err}); nothing killed"
+    if allowed_holders is not None or holders_error is not None:
+        if holders_error is not None:
+            return False, [], f"line in use; holders could not be read during prepare ({holders_error}); nothing killed"
+        allowed_set = {
+            (int(item["pid"]), str(item.get("cmdline", "")))
+            for item in (allowed_holders or [])
+        }
+        unlisted = [item for item in current if (item["pid"], item["cmdline"]) not in allowed_set]
+        if unlisted:
+            return False, [], (
+                f"line in use; unlisted process(es) hold {tty}: {unlisted!r}; nothing killed"
+            )
+        if not current:
+            return False, [], (
+                f"line in use; no matching cu process of this user found on {tty} "
+                "(may belong to another user or a non-cu program); nothing killed"
+            )
+    killed: list[dict[str, Any]] = []
+    for item in current:
         try:
-            os.kill(pid, signal.SIGTERM)
-            killed.append(pid)
+            os.kill(item["pid"], signal.SIGTERM)
+            killed.append(item)
         except OSError:
             pass
-    return killed
+    return True, killed, f"line in use; stopped {len(killed)} listed console process(es): {killed!r}"
 
 
 @dataclass
@@ -144,14 +190,16 @@ class InitResult:
     failed_step: str = ""
     reached_device: bool = False
     log: list[str] = field(default_factory=list)
+    raw_output: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {"device": self.device, "tty": self.tty, "status": self.status,
-                "failed_step": self.failed_step, "log": self.log, "reached_device":self.reached_device}
+                "failed_step": self.failed_step, "log": self.log,
+                "raw_output": self.raw_output, "reached_device": self.reached_device}
 
 
 def _login(con: Console, hostname: str, user: str, passwd: str, timeout: float) -> bool:
-    """沿用 InfoTest _ser_console_login 的分支，每一步都核对提示符；返回是否进到特权模式。"""
+    """Follow InfoTest _ser_console_login branches while checking the prompt at each step; return whether privileged mode was reached."""
     host = re.escape(hostname or "APV")
     con.send("\n")
     ok, out = con.read_until(
@@ -160,11 +208,11 @@ def _login(con: Console, hostname: str, user: str, passwd: str, timeout: float) 
     if not ok:
         return False
 
-    if re.search(r'(?:#|>|\$)\s*$',out):
+    if re.search(r'(?:#|>|\$)\s*\Z', out):
         con.reached_device = True
 
     def enable_if_needed(text: str) -> bool:
-        if re.search(r">\s*$", text.rstrip()) or re.search(rf"{host}>", text):
+        if re.search(r">\s*\Z", text.rstrip()) or re.search(rf"{host}>", text):
             con.send("enable\n")
             ok2, text = con.read_until(r"(#)|(sword:)", timeout)
             if not ok2:
@@ -210,14 +258,22 @@ def _login(con: Console, hostname: str, user: str, passwd: str, timeout: float) 
 
 def init_one(idx: int, *, console_argv: list[str], tty: str, hostname: str, user: str,
              passwd: str, commands: list[str], long_commands: dict[str, int],
-             step_timeout: float, login_timeout: float) -> InitResult:
+             step_timeout: float, login_timeout: float,
+             allowed_holders: list[dict[str, Any]] | None = None,
+             holders_error: str | None = None,
+             proc_root: Path = Path("/proc")) -> InitResult:
     result = InitResult(device=idx, tty=tty)
     con = Console(console_argv)
     try:
         ok, out = con.read_until(r"(Connected\.)|(Line in use)", login_timeout)
         if "Line in use" in out:
-            killed = _kill_console_holders(tty)
-            result.log.append(f"line in use; stopped {len(killed)} console process(es)")
+            can_retry, _killed, note = _kill_listed_holders(
+                tty, allowed_holders, proc_root, holders_error=holders_error
+            )
+            result.log.append(note)
+            if not can_retry:
+                result.failed_step = "line in use"
+                return result
             con.close()
             time.sleep(1)
             con = Console(console_argv)
@@ -241,12 +297,16 @@ def init_one(idx: int, *, console_argv: list[str], tty: str, hostname: str, user
         for command in commands:
             con.send(command + "\n")
             timeout = float(long_commands.get(command, step_timeout))
-            ok, _ = con.read_until(CONFIG_PROMPT, timeout)
+            ok, out = con.read_until(CONFIG_PROMPT, timeout)
             if not ok:
                 result.failed_step = command
-                result.log.append(f"no config prompt within {timeout:.0f}s after: {command}")
+                result.log.append(f"no config prompt within {timeout:.0f}s after: {command} | output={out!r}")
                 return result
-            result.log.append(f"ok: {command}")
+            if _DEVICE_ERROR_RE.search(out):
+                result.failed_step = command
+                result.log.append(f"device rejected: {command} | output={out!r}")
+                return result
+            result.log.append(f"ok: {command} | output={out!r}")
         result.status = "ok"
         return result
     except (OSError, ConsoleError) as exc:
@@ -254,7 +314,8 @@ def init_one(idx: int, *, console_argv: list[str], tty: str, hostname: str, user
         result.log.append(type(exc).__name__ + ": " + str(exc))
         return result
     finally:
-        result.reached_device |= getattr(con,'reached_device',False)
+        result.raw_output = "".join(getattr(con, "transcript", ()))
+        result.reached_device |= getattr(con, 'reached_device', False)
         try:
             con.close()
         except OSError as exc:

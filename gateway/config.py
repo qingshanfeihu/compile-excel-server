@@ -1,6 +1,6 @@
-"""网关配置（gateway.toml）。迁移表里“跳板机本机路径”那一组都在这里，不读任何 environment 文件。
+"""Gateway configuration (gateway.toml). Holds the jumphost-local paths; reads no environment file.
 
-必填项缺了就拒绝启动，不猜：conf 名不再按网卡地址推，框架路径不给默认。
+Refuses to start when required fields are missing instead of guessing: conf name is not derived from NIC addresses and framework paths have no defaults.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-_SAFE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SAFE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 SERVICE_PROTOS = ("http", "https", "tcp", "udp", "dns", "telnet", "scp", "sftp", "file", "ftp", "tftp", "ftps")
 
 
@@ -30,22 +30,22 @@ class InstallRecovery:
 
 @dataclass(frozen=True)
 class GatewayConfig:
-    # 这张床对应的执行构建名（env_prepare 核对设备自述版本与它一致）
+    # Execution build name for this test environment (env_prepare checks the device's reported version against it)
     build: str
-    # 调用方只有 circle-hub 的 worker：本地比对静态密钥的 SHA-256，不回调任何服务端
+    # Sole caller is the circle-hub worker: checks static secret SHA-256 locally with no server callback
     hub_secret_file: Path
     hub_previous_secret_file: Path | None = None
     hub_admin_secret_file: Path | None = None
     hub_subject: str = "circle-hub"
-    # 自毁规则等文法：跳板机本地文件，由运维随 hub 的规则资产更新；不配就是 <state.dir>/domain_grammar.json
+    # Destructive-command grammar file local to the jumphost, updated with hub rule assets; defaults to <state.dir>/domain_grammar.json
     grammar_file: Path = Path()
-    # 监听
+    # Listen
     host: str = "127.0.0.1"
     port: int = 8910
     tls_cert: Path | None = None
     tls_key: Path | None = None
     insecure_lan: bool = False
-    # 框架
+    # Framework
     apv_src: Path = Path()
     py38: Path = Path()
     conf_name: str = ""
@@ -53,36 +53,34 @@ class GatewayConfig:
     pin_device_keys: bool = False
     staging_parent: Path = Path()
     default_module: str = ""
-    run_max_s: int = 2400
-    # 状态
+    # State
     state_dir: Path = Path()
     lease_ttl_s: int = 1800
-    # 结果库：给了口令文件就直连 MySQL，否则借框架自己的 Result_DB
+    # Result database: connect directly to MySQL if a password file is given; otherwise use the framework's Result_DB
     mysql_password_file: Path | None = None
     mysql_user: str = "root"
     mysql_db: str = "smoke_test"
-    # 设备初始化（串口）；命令全在配置里，代码不写任何设备命令
+    # Device initialization (serial console); all device commands live in config, never in code
     console_command: tuple[str, ...] = ("cu", "-s", "9600", "-l", "{tty}")
     tty_name: str = "ttyS{idx}"
-    max_devices: int = 3
     init_commands: tuple[str, ...] = ()
     init_long_commands: dict[str, int] = field(default_factory=dict)
     init_step_timeout_s: int = 5
     login_timeout_s: int = 10
-    # 本床常驻服务（运维维护的清单，bed_topology 原样带给客户端）：{host, ip, proto, port, note}
+    # Standing services of this test environment (operator-maintained list passed through by bed_topology): {host, ip, proto, port, note}
     bed_services: tuple[dict[str, Any], ...] = ()
-    sample_directory: Path | None = None
-    # 装构建（build_install）：框架升级用例所在目录（smoke_test 下）和 conf 里第 i 台设备的升级用例；缺省是 InfoTest 的
+    # build_install: framework upgrade case directory (under smoke_test) and upgrade case for device i in conf; defaults to InfoTest's
     # smoke_test/system/upgrade/99999999{0,1,2}.py
     upgrade_dir: str = "system/upgrade"
     upgrade_cases: tuple[str, ...] = ("999999990", "999999991", "999999992")
-    # 升级用例从床内文件服务器（conf [env] 的 stage_host，目录 stage_dir）取镜像，没有才去 InfoTest 的镜像库下载；
-    # 配了构建库 image_source（镜像所在目录的 http 地址）时，runner 先像 InfoTest 的调度那样把镜像放到那里
+    # Upgrade cases fetch images from the local file server (conf [env] stage_host, stage_dir), falling back to InfoTest's image mirror;
+    # when image_source (HTTP directory URL of the build repo) is set, the executor stages the image there first like InfoTest's scheduler
     upgrade_image_source: str = ""
     upgrade_image_sha256: dict[str, str] = field(default_factory=dict)
     recovery: InstallRecovery | None = None
     upgrade_stage_host: str = "server231"
     upgrade_stage_dir: str = "/var/www/html"
+    sample_directory: Path | None = None
 
     @property
     def conf_path(self) -> Path:
@@ -146,7 +144,7 @@ def _services(raw: Any) -> tuple[dict[str, Any], ...]:
         note = item.get("note", "")
         if not isinstance(note, str):
             raise ConfigError(f"{where}.note 必须是字符串")
-        service = {"host": host, "ip": ip, "proto": proto, "port": port, "note": note}
+        service: dict[str, Any] = {"host": host, "ip": ip, "proto": proto, "port": port, "note": note}
         if "name" in item:
             name = _safe(item["name"], f"{where}.name")
             if not re.fullmatch(r"[a-z][a-z0-9_.-]*", name) or any(s.get("name") == name for s in out):
@@ -251,14 +249,18 @@ def load(path: Path) -> GatewayConfig:
     init = raw.get("init_device") or {}
     bed = raw.get("bed") or {}
     upgrade = raw.get("upgrade") or {}
-    upgrade_dir = str(upgrade.get("dir") or "system/upgrade")
+    def _opt(section: dict[str, Any], key: str, default: Any) -> Any:
+        val = section.get(key)
+        return default if val is None else val
+
+    upgrade_dir = str(_opt(upgrade, "dir", "system/upgrade"))
     if not all(_SAFE.match(part) and part != ".." for part in upgrade_dir.split("/")):
         raise ConfigError(f"upgrade.dir 只能是 smoke_test 下由字母数字与 . _ - 组成的相对路径：{upgrade_dir!r}")
-    upgrade_cases = upgrade.get("cases") or ["999999990", "999999991", "999999992"]
+    upgrade_cases = _opt(upgrade, "cases", ["999999990", "999999991", "999999992"])
     if not isinstance(upgrade_cases, list) or not upgrade_cases:
         raise ConfigError("upgrade.cases 必须是非空的用例编号列表（第 i 个是 conf 里第 i 台设备的升级用例）")
-    image_source = str(upgrade.get("image_source") or "")
-    if image_source and not re.match(r"^https?://[A-Za-z0-9.:-]+(/[A-Za-z0-9._~%/-]*)?$", image_source):
+    image_source = str(_opt(upgrade, "image_source", ""))
+    if image_source and not re.match(r"^https?://[A-Za-z0-9.:-]+(/[A-Za-z0-9._~%/-]*)?\Z", image_source):
         raise ConfigError(f"upgrade.image_source 只能是构建库里镜像所在目录的 http(s) 地址：{image_source!r}")
     image_sha256 = upgrade.get("image_sha256", {})
     if "image_sha256" in upgrade and (
@@ -280,11 +282,11 @@ def load(path: Path) -> GatewayConfig:
                        for pin in [*spec["scripts"], spec["request_sha256"]])):
             raise ConfigError("upgrade.recovery 需要已登记摘要的镜像、逐台构建、同序脚本摘要和请求摘要")
         recovery = InstallRecovery(spec["image"], tuple(spec["builds"]), tuple(spec["scripts"]), spec["request_sha256"])
-    stage_dir = str(upgrade.get("stage_dir") or "/var/www/html")
-    if not re.match(r"^/[A-Za-z0-9._/-]*$", stage_dir) or ".." in stage_dir:
+    stage_dir = str(_opt(upgrade, "stage_dir", "/var/www/html"))
+    if not re.match(r"^/[A-Za-z0-9._/-]*\Z", stage_dir) or ".." in stage_dir:
         raise ConfigError(f"upgrade.stage_dir 必须是绝对路径：{stage_dir!r}")
 
-    conf_name = str(fw.get("conf_name") or "")
+    conf_name = str(_opt(fw, "conf_name", ""))
     if not conf_name:
         raise ConfigError("framework.conf_name 必填（不再按网卡地址推导）")
     if not conf_name.endswith(".conf"):
@@ -296,13 +298,13 @@ def load(path: Path) -> GatewayConfig:
     state_dir = _path(state.get("dir"), "state.dir")
     grammar_file = (_path(hub.get("grammar_file"), "hub.grammar_file", required=False)
                     or state_dir / "domain_grammar.json")
-    commands = init.get("commands") or []
+    commands = _opt(init, "commands", [])
     if not isinstance(commands, list) or not all(isinstance(c, str) for c in commands):
         raise ConfigError("init_device.commands 必须是字符串列表")
-    long_commands = init.get("long_commands") or {}
+    long_commands = _opt(init, "long_commands", {})
     if not isinstance(long_commands, dict):
         raise ConfigError("init_device.long_commands 必须是 {命令: 秒数}")
-    console = device.get("console_command") or ["cu", "-s", "9600", "-l", "{tty}"]
+    console = _opt(device, "console_command", ["cu", "-s", "9600", "-l", "{tty}"])
     cfg = GatewayConfig(
         build=_safe(hub.get("build"), "hub.build"),
         hub_secret_file=_path(hub.get("secret_sha256_file"), "hub.secret_sha256_file"),
@@ -310,10 +312,10 @@ def load(path: Path) -> GatewayConfig:
                                        "hub.previous_secret_sha256_file", required=False),
         hub_admin_secret_file=_path(hub.get("admin_secret_sha256_file"),
                                     "hub.admin_secret_sha256_file", required=False),
-        hub_subject=_safe(hub.get("subject") or "circle-hub", "hub.subject"),
+        hub_subject=_safe(_opt(hub, "subject", "circle-hub"), "hub.subject"),
         grammar_file=grammar_file,
-        host=str(listen.get("host") or "127.0.0.1"),
-        port=int(listen.get("port") or 8910),
+        host=str(_opt(listen, "host", "127.0.0.1")),
+        port=int(_opt(listen, "port", 8910)),
         tls_cert=tls_cert,
         tls_key=tls_key,
         insecure_lan=bool(listen.get("insecure_lan")),
@@ -324,29 +326,27 @@ def load(path: Path) -> GatewayConfig:
         pin_device_keys=fw.get("pin_device_keys", False),
         staging_parent=_path(fw.get("staging_parent"), "framework.staging_parent"),
         default_module=_safe(fw.get("default_module"), "framework.default_module"),
-        run_max_s=int(fw.get("run_max_s") or 2400),
         state_dir=state_dir,
-        lease_ttl_s=int(state.get("lease_ttl_s") or 1800),
+        lease_ttl_s=int(_opt(state, "lease_ttl_s", 1800)),
         mysql_password_file=_path(results.get("mysql_password_file"),
                                   "results.mysql_password_file", required=False),
-        mysql_user=str(results.get("mysql_user") or "root"),
-        mysql_db=str(results.get("mysql_db") or "smoke_test"),
+        mysql_user=str(_opt(results, "mysql_user", "root")),
+        mysql_db=str(_opt(results, "mysql_db", "smoke_test")),
         console_command=tuple(str(part) for part in console),
-        tty_name=str(device.get("tty_name") or "ttyS{idx}"),
-        max_devices=int(device.get("max_devices") or 3),
+        tty_name=str(_opt(device, "tty_name", "ttyS{idx}")),
         init_commands=tuple(commands),
         init_long_commands={str(k): int(v) for k, v in long_commands.items()},
-        init_step_timeout_s=int(init.get("step_timeout_s") or 5),
-        login_timeout_s=int(init.get("login_timeout_s") or 10),
+        init_step_timeout_s=int(_opt(init, "step_timeout_s", 5)),
+        login_timeout_s=int(_opt(init, "login_timeout_s", 10)),
         bed_services=_services(bed.get("services")),
-        sample_directory=_path(bed.get("sample_directory"), "bed.sample_directory", required=False),
         upgrade_dir=upgrade_dir,
         upgrade_cases=tuple(_safe(case, "upgrade.cases") for case in upgrade_cases),
         upgrade_image_source=image_source,
         upgrade_image_sha256=image_sha256,
         recovery=recovery,
-        upgrade_stage_host=_safe(upgrade.get("stage_host") or "server231", "upgrade.stage_host"),
+        upgrade_stage_host=_safe(_opt(upgrade, "stage_host", "server231"), "upgrade.stage_host"),
         upgrade_stage_dir=stage_dir,
+        sample_directory=_path(bed.get("sample_directory"), "bed.sample_directory", required=False),
     )
     if not cfg.is_loopback and not cfg.tls_cert and not cfg.insecure_lan:
         raise ConfigError("监听非回环地址必须配 TLS（listen.tls_cert/tls_key），"

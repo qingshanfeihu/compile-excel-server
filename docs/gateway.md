@@ -1,10 +1,10 @@
 # 跳板机网关（cexg）
 
-网关装在跳板机上，以测试框架所在的用户身份运行。它把“上机”变成几个工具（circle-hub 的 worker 通过 `POST /mcp` 调用）：租床、准备环境、提交用例、取结果、只读探测、初始化设备。跳板机和设备的口令只存在跳板机上（网关读框架的 conf）。网关只有一个调用方——hub 的 worker，它拿一把静态密钥来调用，网关本地比对密钥的 SHA-256，不回调任何服务端；谁能用 hub、能做什么，由 hub 自己决定。
+网关装在跳板机上，以测试框架所在的用户身份运行。它把“上机”变成几个工具（circle-hub 的 worker 通过 `POST /mcp` 调用）：租测试环境、准备环境、提交用例、取结果、只读探测、初始化设备。跳板机和设备的口令只存在跳板机上（网关读框架的 conf）。网关只有一个调用方——hub 的 worker，它拿一把静态密钥来调用，网关本地比对密钥的 SHA-256，不回调任何服务端；谁能用 hub、能做什么，由 hub 自己决定。
 
 ## 安装
 
-**0.4.0 安装前置条件**：仅在床空闲、没有进行中任务时升级。集成者须先只读核对真实框架收集器，
+**0.4.0 安装前置条件**：仅在测试环境空闲、没有进行中任务时升级。集成者须先只读核对真实框架收集器，
 确认它在报告目录及结果库 URL 中完整保留 `<task_id>/ist_staging_<module>/<首案编号>`，并核对结果库覆盖/保留规则。
 这一步在安装之前完成，不只是认证版本之前。本仓仅用假框架验证，尚未完成真实收集器核对。
 新目录对所有调用方生效（含不传 request_id 的旧调用方）；若 task_id 层被丢掉，所有调用方均会缺结果或无法证明归属，
@@ -55,7 +55,7 @@ cexg sample-config > ~/.config/cexg/gateway.toml
 |---|---|
 | `[hub] secret_sha256_file` | hub 密钥的 SHA-256 摘要文件（600） |
 | `[hub] admin_secret_sha256_file` | 可选，管理密钥的摘要文件；配了 `init_device` 才可用 |
-| `[hub] build` | 这张床对应的执行构建名 |
+| `[hub] build` | 这套测试环境对应的执行构建名 |
 | `[hub] grammar_file` | 可选，规则文件路径；留空用 `<state.dir>/domain_grammar.json` |
 | `[listen] host` / `port` | 给其他电脑用填 `0.0.0.0`，端口默认 8910 |
 | `[listen] tls_cert` / `tls_key` | `gateway.pem` / `gateway.key` |
@@ -138,15 +138,15 @@ The authenticated session requires the server to challenge the login and accept 
 
 | 工具 | 需要的权限 | 说明 |
 |---|---|---|
-| `lease_acquire` / `lease_heartbeat` / `lease_release` / `lease_status` | `jumphost:run` | 单床租约，带防并发令牌；会碰设备的工具都要带着当前租约 |
-| `env_prepare` | `jumphost:run` | 检查框架文件、conf、设备可达、设备自述的构建、规则与凭据字面量可用。规则文件的身份在结果的 `rules_identity` 里（文件内容的 `sha256`，加上文件自己声明的 `id`、`schema`、`version`），与 `tools/list` 的 `_meta.rules_identity` 相同，`destructive_rules` 的明细附上这些值。床上装的构建以设备自述为准（`build_install` 之后就变了），回在 `device_build`；配置的 `[hub] build` 只定框架用 conf 哪一段凭据登录设备，设备自述的构建落在另一段凭据里时不 ready。客户端带上用例编译时的构建号，与设备自述不符就不 ready（写不成构建名的在受理时拒绝）；不带时照常检查，结果里 `build_checked: false`。同一租约里随后的 `case_submit`、`build_install` 以这次看到的构建起 runner（`--build`，结果库的构建表跟着它），没跑过 `env_prepare` 的租约用配置的构建。`device_count` 是 conf `[comm] ssh_ips` 列出的设备台数（用例只能用 `APV_0` 到 `APV_<台数-1>`）。结果另带 `conf.device_ips`：这些设备的管理地址，按 conf `[comm] ssh_ips` 的原顺序（hub 结果解析按它把 runner 日志行归到 `APV_<序号>`）；conf `[comm] marks` 给了设备名时另有同序的 `conf.device_names`；conf `[env]` 登记了主机时另有 `conf.hosts`，每台一项 `{name, device_index}`，`device_index` 是 `probe_show` 读这台主机用的序号（第一台主机接在最后一台设备之后；不在固定八个名字里的主机没有这个键）。`device_builds` 每台设备一行：`device_index`、`build`，conf 给了设备名时另有 `device_name`。conf 读不到时没有 `conf` 字段（不拿空数组冒充），`framework_conf` 检查 `ok=false`；规则文件读不到或不是 JSON 时没有 `rules_identity` 字段，`destructive_rules` 检查 `ok=false` |
-| `case_submit` | `jumphost:run` | 冻结工作簿 → 上机前检查（压缩包与体积、Excel 契约、自毁命令、框架凭据字面量、床上没有的设备：E 列 `APV_k` / `Segk_tmp` 的 k 不小于设备台数就拒收；框架连不上第 k 台时整卷一个案都不跑）→ 只读落位、哈希对账 → 开始运行。回执带 `task_id`、`request_id`（传入时）、`submit_autoid`（最后一级落位目录名，即卷里第一个案）和 `module`；序号协议传 `request_id`、`dispatch_sequence`、`sequence_scope`，在租约检查前记账并去重 |
-| `build_install` | `jumphost:run` | 装构建，照 InfoTest：用框架自己的升级用例 `smoke_test/system/upgrade/99999999{0,1,2}.py`（conf 里第 i 台设备一个，`[upgrade] cases` 可改），带 `test_build=<镜像名>` 跑。设备已是目标版本就跳过；否则用例在床内文件服务器上缺镜像时先下载，再 `system update`、等重启、升级后 `show version` 核对。请求 `install_b64` 是 `{schema: "bed-install@1", build, image}` 的 JSON：镜像名只许字母、数字和 `. _ -`，以 `.click` 或 `.array` 结尾，并且按升级用例的读法（第一个 `-` 之后到最后一个 `.` 之前，`_` 读作 `.`）正好是 `build`，否则在上机前拒收。用例文件逐字节复制到 `<staging_parent>/<task_id>/ist_install/` 再跑，报告目录因此带 task_id，归属与工作簿一样唯一。请求协议、拒绝阶段、去重和恢复与 `case_submit` 相同；回执另带 `build`、`image`、`target_version` 和每个用例文件的摘要。之后同样用 `case_status`、`case_results` 读，每台设备的升级用例是一个案。配了 `[upgrade] image_source`（构建库里镜像所在目录的 http 地址）时，runner 先把镜像放到 `[upgrade] stage_host`（conf `[env]` 里的主机，缺省 server231）的 `stage_dir`（缺省 /var/www/html）：已在且非空就不动，否则在跳板机上从构建库下载、经框架的主机登录写临时名再换名；回执的 `image_staging` 写明从哪里放到哪里 |
+| `lease_acquire` / `lease_heartbeat` / `lease_release` / `lease_status` | `jumphost:run` | 单套测试环境租约，带防并发令牌；会碰设备的工具都要带着当前租约 |
+| `env_prepare` | `jumphost:run` | 检查框架文件、conf、设备可达、设备自述的构建、规则与凭据字面量可用；返回前先读取跳板机的 `who` 原文并放进 `who` 字段（读不到时记 `ok=false` 与 `error`，不新增停下条件）。规则文件的身份在结果的 `rules_identity` 里（文件内容的 `sha256`，加上文件自己声明的 `id`、`schema`、`version`），与 `tools/list` 的 `_meta.rules_identity` 相同，`destructive_rules` 的明细附上这些值。测试环境上装的构建以设备自述为准（`build_install` 之后就变了），回在 `device_build`；配置的 `[hub] build` 只定框架用 conf 哪一段凭据登录设备，设备自述的构建落在另一段凭据里时不 ready。客户端带上用例编译时的构建号，与设备自述不符就不 ready（写不成构建名的在受理时拒绝）；不带时照常检查，结果里 `build_checked: false`。同一租约里随后的 `case_submit`、`build_install` 以这次看到的构建起 runner（`--build`，结果库的构建表跟着它），没跑过 `env_prepare` 的租约用配置的构建。`device_count` 是 conf `[comm] ssh_ips` 列出的设备台数（用例只能用 `APV_0` 到 `APV_<台数-1>`）。结果另带 `conf.device_ips`：这些设备的管理地址，按 conf `[comm] ssh_ips` 的原顺序（hub 结果解析按它把 runner 日志行归到 `APV_<序号>`）；conf `[comm] marks` 给了设备名时另有同序的 `conf.device_names`；conf `[env]` 登记了主机时另有 `conf.hosts`，每台一项 `{name, device_index}`，`device_index` 是 `probe_show` 读这台主机用的序号（第一台主机接在最后一台设备之后；不在固定八个名字里的主机没有这个键）。`device_builds` 每台设备一行：`device_index`、`build`，conf 给了设备名时另有 `device_name`。conf 读不到时没有 `conf` 字段（不拿空数组冒充），`framework_conf` 检查 `ok=false`；规则文件读不到或不是 JSON 时没有 `rules_identity` 字段，`destructive_rules` 检查 `ok=false` |
+| `case_submit` | `jumphost:run` | 冻结自动化用例 Excel → 测试执行前检查（压缩包结构、Excel 格式上限、破坏性命令文字规则、框架凭据字面量、测试环境里没有的设备：E 列 `APV_k` / `Segk_tmp` 的 k 不小于设备台数就拒收；框架连不上第 k 台时整卷用例都不跑）→ 只读落位、摘要对账 → 开始运行。其中破坏性命令检查只按 `domain_grammar.json` 的文字规则（不是命令树）匹配真正发给设备的命令参数，描述、期望文字、测试主机脚本与非命令参数不算，拒收时写明单元格、命中规则和原文。回执带 `task_id`、`request_id`（传入时）、`submit_autoid`（最后一级落位目录名，即卷里第一条用例）和 `module`；序号协议传 `request_id`、`dispatch_sequence`、`sequence_scope`，在租约检查前记账并去重 |
+| `build_install` | `jumphost:run` | 装构建，照 InfoTest：用框架自己的升级用例 `smoke_test/system/upgrade/99999999{0,1,2}.py`（conf 里第 i 台设备一个，`[upgrade] cases` 可改），带 `test_build=<镜像名>` 跑；暂存前先读取跳板机的 `who` 原文并放进 `who` 字段（读不到时记 `ok=false` 与 `error`，不新增停下条件）。设备已是目标版本就跳过；否则用例在测试环境内文件服务器上缺镜像时先下载，再 `system update`、等重启、升级后 `show version` 核对。请求 `install_b64` 是 `{schema: "bed-install@1", build, image}` 的 JSON：镜像名只许字母、数字和 `. _ -`，以 `.click` 或 `.array` 结尾，并且按升级用例的读法（第一个 `-` 之后到最后一个 `.` 之前，`_` 读作 `.`）正好是 `build`，否则在上机前拒收。用例文件逐字节复制到 `<staging_parent>/<task_id>/ist_install/` 再跑，报告目录因此带 task_id，归属与工作簿一样唯一。请求协议、拒绝阶段、去重和恢复与 `case_submit` 相同；回执另带 `build`、`image`、`target_version` 和每个用例文件的摘要。之后同样用 `case_status`、`case_results` 读，每台设备的升级用例是一个案。配了 `[upgrade] image_source`（构建库里镜像所在目录的 http 地址）时，runner 先把镜像放到 `[upgrade] stage_host`（conf `[env]` 里的主机，缺省 server231）的 `stage_dir`（缺省 /var/www/html）：已在且非空就不动，否则在跳板机上从构建库下载、经框架的主机登录写临时名再换名；回执的 `image_staging` 写明从哪里放到哪里 |
 | `case_request` | `jumphost:run` | 按 `request_id` 只读查询，无需租约、不碰设备，`readOnlyHint: true`。只有本调用主体能看到自己的记录；不存在和别人的记录回答同形 |
-| `case_status` / `case_results` | `jumphost:run` | 状态与结果。结果来自框架结果库，只认本次运行报告目录下的行（同一构建表里别的床、上一轮留下的行不算，条数记在 `ignored_rows`）；0.4.0 起新投递按带 `task_id` 的完整落位目录取结果、日志和会话，不再靠时间窗；目录外的同名报告不算。每个案都带 `sessions`（0.4.7 起通过的案也带：框架日志只记发出的命令，核验方要从会话里看通过是否建立在被设备拒绝的命令上）：本次运行里该案每个设备的命令行会话（`apv_<ip>.txt`）与触发机会话的尾部（每份最多 12000 字符、最多 8 份）。回执带 `rc`（框架进程退出码）、`run_dir`、`report_dir`、`submit_autoid`、`module`。运行进程没写完成状态就消失了（网关重启、内存不足、被人杀掉）时报 `lost`，`case_results` 回 `channel: runner_lost`（没有判定，需要重投） |
+| `case_status` / `case_results` | `jumphost:run` | 状态与结果。结果来自框架结果库，只认本次运行报告目录下的行（同一构建表里别的测试环境、上一轮留下的行不算，条数记在 `ignored_rows`）；0.4.0 起新投递按带 `task_id` 的完整落位目录取结果、日志和会话，不再靠时间窗；目录外的同名报告不算。每个案都带 `sessions`（0.4.7 起通过的案也带：框架日志只记发出的命令，核验方要从会话里看通过是否建立在被设备拒绝的命令上）：本次运行里该案每个设备的命令行会话（`apv_<ip>.txt`）与触发机会话的尾部（每份最多 12000 字符、最多 8 份）。回执带 `rc`（框架进程退出码）、`run_dir`、`report_dir`、`submit_autoid`、`module`。运行进程没写完成状态就消失了（网关重启、内存不足、被人杀掉）时报 `lost`，`case_results` 回 `channel: runner_lost`（没有判定，需要重投） |
 | `probe_show` | `jumphost:run` | 单条只读命令，目标由 `device_index`（缺省 0）、`host` 或两者一起选择，见下面主机的部分。conf `[comm] ssh_ips` 列出的设备：一行以 `show` 或 `get` 开头，参数只许字母、数字、空格和 `_ . , : / @ % + = * " ' -`；设备分页时按 `--More--` 逐页翻读（只发空格）；等不到设备提示符时回 `truncated: true`。设备只回一个插入符（`^`）拒绝这条命令时，如果框架带着工程模式助手（`<apv_src>/lib/apv/eng_challenge.py`），网关依次在工程模式、配置模式里重发同一条命令，在 `note` 里写明哪种模式给出了回答，结束后退回原来的级别；框架没有这个助手就不发任何别的命令。主机接在设备之后：第一台主机的序号是设备台数，顺序固定为 `clientc`、`clientd`、`cliente`、`routera`、`routerb`、`server213`、`server231`、`server232`（2 台设备时是 2 到 9 号，3 台设备时是 3 到 10 号），设备的序号不因主机而变。`host` 按名字指定主机，不随设备台数变化：名字是这八个，或 conf `[env]` 里另外登记了地址的名字（这样的主机没有序号，只能单给 `host`）。`device_index` 和 `host` 同时给出时必须指向同一台，对不上就拒绝，什么也不发，拒绝里写明两个参数收到的值、各自在这个测试环境里是什么，以及允许的值。主机的地址取 conf `[env]` 里的同名项，conf 里没有登记的名字也拒绝，并列出 conf 已登记的名字。主机读一行只读 Linux 命令，只许固定清单里的读取类程序（`cat`、`grep`、`ls`、`ss`、`ip addr show` 等），用管道、`;`、`&&` 连接，除 `2>&1` 外不许重定向，不许命令替换，也不许写文件、执行命令和改动主机的选项（`ss -K`、`file -C`、`df --sync`）；用框架自己的主机凭据登录，主机密钥首次见到即钉在 `<状态目录>/bed_host_key_pins.json`，之后对不上就不递口令。回答里的 `device_index`、`host`（主机）和 `device_name`（conf `[comm] marks` 给了名字的设备）说明实际读的是哪一台；不在固定八个名字里的主机没有 `device_index` |
-| `bed_topology` | `jumphost:run` | 本床拓扑（`network_topology.json`）：跳板机网卡与邻居、conf 里各台主机的接口地址（用框架自己的凭据登录，主机密钥首次见到即钉住）、可达被测设备的 `show ip address`。要租约，缓存到下次 `refresh`。另带 `services`：`gateway.toml` 里 `[[bed.services]]` 列的常驻服务（没配就是空列表） |
-| `init_device` | `jumphost:admin` | 串口重置，分两步：`prepare` 给出计划和一次性确认码，`confirm` 带着确认码执行；每一步都核对配置模式提示符。显式给 `device_count` 时必须 ≥ 1 |
+| `bed_topology` | `jumphost:run` | 本测试环境拓扑（`network_topology.json`）：跳板机网卡与邻居、conf 里各台主机的接口地址（用框架自己的凭据登录，主机密钥首次见到即钉住）、可达被测设备的 `show ip address`。要租约，缓存到下次 `refresh`。另带 `services`：`gateway.toml` 里 `[[bed.services]]` 列的常驻服务（没配就是空列表） |
+| `init_device` | `jumphost:admin` | 串口重置，分两步：`prepare` 给出计划（逐个 tty 列出占用它的网关当前用户 `cu` 进程的 `pid` 与命令行）和一次性确认码，并写明只能看到网关当前用户的 `cu` 进程、prepare 阶段不向设备发命令因此读不到配置模式、确认后如设备回“别人正在配置模式”允许发 `conf ter force`；`confirm` 带着确认码执行，只结束 `prepare` 计划里列出的进程（按 `pid` 和命令行比对），若有其他未列出的进程占用串口，该设备直接停下并如实回报，不杀未列出的进程。每一步都核对配置模式提示符。显式给 `device_count` 时必须 ≥ 1 |
 
 所有回给客户端的内容都经过脱敏：网关知道的口令字面值（conf 口令项、结果库口令、框架凭据字面量）一律换成 `***`。
 
@@ -158,11 +158,11 @@ The authenticated session requires the server to challenge the login and accept 
 - **拒绝阶段**：回答和 `tool_refused` 审计带 `stage`、`reached_device`。提交依次为 `admission`、`lease`、`precheck`、`bed_busy`、`staging`、`launch`，拒绝一律 `false`；runner 已起以后回任务状态，不伪装成拒绝。探测用 `probe`，初始化用 `initialization`；代理在 SSH 登录后明确回传标记，响应丢失时用本地登录标记补回事实；初始化也保留登录状态，登录后失败不会报成未上机。
 - **查账与保留边界**：`case_request` 接受 `sequence_scope`，返回该主体/序号流的 `sequence_floor`。不大于回收线的序号一律拒绝，已用序号也不能搭配新 id。已回收/序号拒绝回 stage: collected、reached_device: null：只证明本次没有再执行，不能把原派发的历史效果说成未触达。`received_at/not_after/gateway_time/gc_before/journal_since` 只作记录，不参与受理、回收或未执行判定；查空不证明未执行。明确拒收/未启动事实仍须绑定原请求身份、摘要和可靠日志身份；不能凭两机器时间次序推断。
 - **派发目录与兼容边界**：0.4.0 新目录是 `<staging_parent>/<task_id>/ist_staging_<module>/<首案编号>`，紧邻父目录仍给模块、最后一级仍给首案编号。假框架按这两级取名字，并在报告路径中保留 task_id；查询只认完整路径，结果库旧行被覆盖时保留“该派发缺结果行”的发现，不借新派发的行。若没有或出现多份对应报告，不选择最新一份冒充；返回明确缺失原因及检查本次日志、恢复归属证据的动作。回执回显请求 id，结果各通道回显请求 id、task_id，确认唯一目录时回 `ownership: staging_directory`，否则回 `ownership: none`。**真实框架对此目录布局尚未核对**：本次只跑合成夹具；集成者须在安装之前只读核对真实收集路径、报告 URL 和结果库保留规则（不是仅在版本认证之前核对）。升级前任务不具有新目录归属保证。
-- **清理**：`cexg journal-gc --config … --holder <主体> --sequence-scope <执行器> --through-sequence <整数> [--apply]` 按序号回收请求详情，回收线只增并持久化；待处理请求阻止回收，床忙时拒绝。先停住该序号范围的新签发和在途派发并完成对账，再回收；旧无序号记录永久保留。原 `cexg gc --days` 只清任务文件及目录，不清请求账本；关联请求详情未回收时保留任务目录。
+- **清理**：`cexg journal-gc --config … --holder <主体> --sequence-scope <执行器> --through-sequence <整数> [--apply]` 按序号回收请求详情，回收线只增并持久化；待处理请求阻止回收，测试环境忙时拒绝。先停住该序号范围的新签发和在途派发并完成对账，再回收；旧无序号记录永久保留。原 `cexg gc --days` 只清任务文件及目录，不清请求账本；关联请求详情未回收时保留任务目录。
 - **审计**：`cexg audit-verify --config …` 复核网关的审计日志哈希链。
-- **互斥**：床锁 `<状态目录>/bed.lock` 用 `flock`，锁随测试进程组继承，进程结束时内核自动释放；不写进程号、不删锁文件。运行进程另继承 `<状态目录>/tasks/<任务>.alive` 锁，进程号记在 `<任务>.runner.json`。
+- **互斥**：测试环境锁 `<状态目录>/bed.lock` 用 `flock`，锁随测试进程组继承，进程结束时内核自动释放；不写进程号、不删锁文件。运行进程另继承 `<状态目录>/tasks/<任务>.alive` 锁，进程号记在 `<任务>.runner.json`。
 - **连接**：证书握手在连接线程里做（10 秒超时），空闲连接 60 秒后断开。
-- **拓扑缓存**：床拓扑缓存在 `<状态目录>/bed_topology.json`；登录床内主机时见过的主机密钥钉在 `<状态目录>/bed_host_key_pins.json`，之后对不上的主机不再递口令，只在结果里报出来。
+- **拓扑缓存**：测试环境拓扑缓存在 `<状态目录>/bed_topology.json`；登录测试环境内主机时见过的主机密钥钉在 `<状态目录>/bed_host_key_pins.json`，之后对不上的主机不再递口令，只在结果里报出来。
 - **设备命令**：设备初始化的命令全部来自 `gateway.toml` 的 `init_device.commands`，代码里不写设备命令。
 - **规则文件与身份**：`hub.grammar_file`（默认 `<状态目录>/domain_grammar.json`）是跳板机本地文件，文件的 inode、状态变更时间、修改时间或大小变了就重读；文件不在或不是 JSON 时拒绝上机。规则文件可读且是合法的 JSON 对象时，`tools/list` 在结果的 `_meta.rules_identity` 里给出 `{"sha256": …}`（文件声明了 `id`、`schema`、`version` 时一并给出），`env_prepare` 的结果同样带 `rules_identity`；文件读不到或无效时 `tools/list` 不带 `_meta`，其余内容照常，`env_prepare` 不带 `rules_identity`。环境检查拿这个 `sha256` 与登记的规则身份比对。
 - **一把密钥一个控制方**：网关按运行密钥认出 Hub；同一把密钥之下，只靠 `X-Circle-Hub-Actor` 头里的调用方标识区分调用方，分不出两个拿着同一把密钥的 Hub，租约一释放，先来的先拿到。所以一把运行密钥只给一个 Hub，不要复制给别的 Hub；从备份恢复出来的 Hub 先换密钥，再去控制测试环境。把测试环境交给另一个 Hub，就是由接手的 Hub 换密钥，步骤见“0.4.1：运行钥匙重叠与 Hub 结果字段”，不用重启网关；删掉 previous 文件以后，原来的 Hub 得到 401，取不了租约，也提交不了。原 Hub 手里没到期的租约仍会挡住接手的 Hub，直到它被释放或到期（`[state] lease_ttl_s`，缺省 1800 秒，续约时重新计时，网关重启也不清除）；网关没有结束别人租约的命令。
@@ -192,12 +192,12 @@ The authenticated session requires the server to challenge the login and accept 
 `<state.dir 的同级目录>/<state.dir 末段名>.request-journal/requests.db`，例如配置为 `state` 时使用
 同级 `state.request-journal/requests.db`。`state.db` 仍保存租约和任务列表，但不再作为请求日志的副本。
 恢复旧 `state.db` 不会抹掉已登记的投递，也不会改变请求日志身份；启动前的快照支持主库任务行丢失后的查询和去重。
-旧库首次升级会迁移原有请求并换日志身份和起点，须在服务停止、床空闲时执行。
+旧库首次升级会迁移原有请求并换日志身份和起点，须在服务停止、测试环境空闲时执行。
 主库记录独立日志的存储身份，独立日志丢失或与该身份不符时拒绝启动，管理员须恢复可信的当前日志。
 备份和灾备必须单独保护请求日志；不得只恢复旧主库后删除请求日志来“修复”启动失败。
 
 本机无法检测独立日志及其身份一起回退（例如从旧备份恢复两个目录或切换到旧副本）。
-发生这种恢复时，管理员必须先停止网关、核对床和未决 runner，再在离线且床空闲时运行
+发生这种恢复时，管理员必须先停止网关、核对测试环境和未决 runner，再在离线且测试环境空闲时运行
 `cexg journal-reset --config gateway.toml --reason "Restore reconciled backup"`，然后再启动服务。
 命令改变公开 `journal_id`，将 `journal_since` 抬到持久时钟下限与当前时间的较大值，保留请求行、清理边界和永久墓碑；
 不会把旧请求变成新的投递。命令不负责停服，运行中的服务不得并行执行此维护动作。
@@ -223,7 +223,7 @@ The authenticated session requires the server to challenge the login and accept 
 `ownership_reason` 区分 legacy_layout、no_report、ambiguous_reports（及越界路径）。
 尚未跑完或 runner 丢失时未核验归属，分别为 not_determined_not_completed、not_determined_runner_lost；
 前者按 next_action 查询 case_status 后再读结果，后者由管理员恢复本任务 runner 和派发证据再核验。须检查派发日志、
-收集器目录和保留证据，由运维恢复或明确报能力缺口，重复读取本身不能修复。升级仅在床空闲时进行。
+收集器目录和保留证据，由运维恢复或明确报能力缺口，重复读取本身不能修复。升级仅在测试环境空闲时进行。
 
 凭据字面量刷新失败时保留上次成功集合和旧时间戳，下一次读取继续尝试刷新；不把失败缓存成空集合。
 若尚无成功扫描，设备文本整份扣留，回答 ok:false、stage:redaction 与修复框架源码后重读的动作。

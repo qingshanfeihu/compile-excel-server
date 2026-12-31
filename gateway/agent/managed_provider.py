@@ -213,14 +213,15 @@ class Session:
                            correlation=self._task.correlation(self._item, step['row']))
             from .verified_api import RestBatch
             codec = getattr(self._task, 'rest_codec', None)
-            transport = RestBatch(self._login, codec) if codec is not None else self._login
+            transport = (RestBatch(self._login, codec, path=getattr(self._task, 'batch_cli_path', None))
+                         if codec is not None else self._login)
             result = self._api(transport, command, binding=binding, record=self._task.record_api)
             require(result.get('channel') == 'api')
             outcome = result['outcome']
             facts = {key: outcome[key] for key in ('status','api_ok','command_ok','business_ok')
                      if outcome[key] is not None}
             result['observations'] = [
-                {**{k: rule[k] for k in ('id', 'resource') if k in rule}, 'complete': True, 'facts': facts}
+                {**{k: rule[k] for k in ('id', 'resource') if k in rule}, 'complete': True, 'facts': dict(facts)}
                 for rule in step.get('observations', ())]
             return result
         sender = 'cmd_config' if method == 'array_config' else method

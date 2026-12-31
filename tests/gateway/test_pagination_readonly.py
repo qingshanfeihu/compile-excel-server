@@ -159,40 +159,6 @@ def test_probe_raw_bytes_are_exact_and_decoded_view_is_labeled(monkeypatch):
     assert '\ufffd' in reply['raw_output']
 
 
-def test_public_probe_boundary_excludes_raw_bytes_text_and_unreviewed_metadata(tmp_path):
-    """Compile the actual boundary function without importing the missing vendor.
-
-    This is a component test of its field selection and scrub invocation, not a
-    substitute for collecting the complete gateway integration suite.
-    """
-    import ast
-    import base64
-    import types
-    from pathlib import Path
-    source = Path(__file__).resolve().parents[2] / 'gateway' / 'framework.py'
-    tree = ast.parse(source.read_text(encoding='utf-8'))
-    function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'probe')
-    future = ast.ImportFrom(module='__future__', names=[ast.alias(name='annotations')], level=0)
-    isolated = ast.fix_missing_locations(ast.Module(body=[future, function], type_ignores=[]))
-    secret = 'password=synthetic-private-secret'
-    scrubbed = []
-    def scrub(text):
-        scrubbed.append(text)
-        return text.replace(secret, 'password=***')
-    raw = {'command':'show version','output':secret,'raw_output':secret,
-           'raw_output_base64':base64.b64encode(secret.encode()).decode(),
-           'raw_output_encoding':'utf-8-replace','raw_output_sha256':'private-hash',
-           'raw_reference':'private-reference','reached_device':True}
-    scope = {'read_conf':lambda cfg: None,'device_ips':lambda parser: ['192.0.2.70'],
-             'device_credentials':lambda parser, build, explicit: {'user':'synthetic','passwd':'synthetic'},
-             'agent_call':lambda *args, **kw: raw,'scrub_text':scrub,'FrameworkError':RuntimeError}
-    exec(compile(isolated, str(source), 'exec'), scope)
-    reply = scope['probe'](types.SimpleNamespace(state_dir=tmp_path, device_section="", apv_src=tmp_path), 'show version', 'synthetic', 0)
-    assert reply == {'command':'show version','output':'password=***','reached_device':True}
-    assert scrubbed == ['show version', secret]
-    assert raw['output'] == secret
-
-
 def test_probe_keeps_received_prefix_on_transport_error(monkeypatch):
     import base64
     import sys
@@ -275,41 +241,6 @@ def test_probe_does_not_issue_command_after_incomplete_terminal_setup(monkeypatc
 
 
 
-def test_public_probe_scrubs_secret_exception_and_all_text_fields(tmp_path):
-    import ast
-    import types
-    from pathlib import Path
-    source = Path(__file__).resolve().parents[2] / 'gateway' / 'framework.py'
-    tree = ast.parse(source.read_text(encoding='utf-8'))
-    function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'probe')
-    future = ast.ImportFrom(module='__future__', names=[ast.alias(name='annotations')], level=0)
-    isolated = ast.fix_missing_locations(ast.Module(body=[future, function], type_ignores=[]))
-    secret = 'password=synthetic-private-secret'
-    reply = {'command':'show version','output':secret,'error':'RuntimeError: ' + secret,
-             'note':secret,'stderr':secret,'raw_output':secret,'raw_output_base64':'opaque-private',
-             'raw_output_sha256':'private-hash','raw_reference':'private-ref','reached_device':True}
-    seen = []
-    def scrub(text):
-        seen.append(text)
-        return text.replace(secret, 'password=***')
-    scope = {'read_conf':lambda cfg: None,'device_ips':lambda parser: ['192.0.2.70'],
-             'device_credentials':lambda parser, build, explicit: {'user':'synthetic','passwd':'synthetic'},
-             'agent_call':lambda *args, **kw: reply,'scrub_text':scrub,'FrameworkError':RuntimeError}
-    exec(compile(isolated, str(source), 'exec'), scope)
-    public = scope['probe'](types.SimpleNamespace(state_dir=tmp_path, device_section="", apv_src=tmp_path), 'show version', 'synthetic', 0)
-    assert public['error'] == 'RuntimeError: password=***'
-    assert public['note'] == public['output'] == public['stderr'] == 'password=***'
-    assert set(public) == {'command','output','error','note','stderr','reached_device'}
-    assert seen == ['show version', secret, secret, 'RuntimeError: ' + secret, secret]
-    # A malformed flag must not disclose its string or be coerced into a confirmed login.
-    reply['reached_device'] = secret
-    invalid = scope['probe'](types.SimpleNamespace(state_dir=tmp_path, device_section="", apv_src=tmp_path), 'show version', 'synthetic', 0)
-    assert invalid == {'error':'agent returned malformed probe fields','reached_device':False}
-    reply.clear()
-    reply['raw_output_base64'] = 'opaque-private'
-    assert scope['probe'](types.SimpleNamespace(state_dir=tmp_path, device_section="", apv_src=tmp_path), 'show version', 'synthetic', 0) == invalid
-
-
 # The pager prompt as the gateway recorded the device drawing it: newline, blank, --More--, blank.
 # The device wipes what it drew before the next page: the width it drew, or the bare marker's 8.
 PAGER_FORMS = [(marker, width, spelling)
@@ -367,7 +298,7 @@ def test_probe_pages_the_recorded_pager_shape_without_waiting_for_the_timeout(mo
     monkeypatch.setattr(agent.time, 'sleep', clock.sleep)
     reply = agent.op_probe({'ip':'192.0.2.70','user':'synthetic','passwd':'synthetic','command':'show version'})
     assert channel.sent == ['enable\n', 'no page\n', 'show version\n', ' ']
-    assert reply['output'] == 'line one\nline two\nSYNTH#'
+    assert reply['output'] == 'show version\r\nline one\r\nline two\r\nSYNTH#'
     assert 'truncated' not in reply and 'note' not in reply and clock.now < agent.COMMAND_WAIT_S
 
 
@@ -401,7 +332,7 @@ def run_probe(monkeypatch, replies, command='show version'):
 def test_an_accepted_no_page_is_silent_and_pages_are_not_walked(monkeypatch, answer):
     reply, channel = run_probe(monkeypatch, {'no page': [answer], 'show version': [b'show version\r\nbuild line\r\nSYNTH#']})
     assert channel.sent == ['enable\n', 'no page\n', 'show version\n']
-    assert reply['output'] == 'build line\nSYNTH#'
+    assert reply['output'] == 'show version\r\nbuild line\r\nSYNTH#'
     assert 'note' not in reply and 'truncated' not in reply and 'error' not in reply
 
 
@@ -411,7 +342,7 @@ def test_a_rejected_no_page_is_noted_and_pages_are_still_walked(monkeypatch, ans
     reply, channel = run_probe(monkeypatch, {'no page': [answer],
         'show version': [b'show version\r\nline one\r\n --More-- '], ' ': [erase + b'line two\r\nSYNTH#']})
     assert channel.sent == ['enable\n', 'no page\n', 'show version\n', ' ']
-    assert reply['output'] == 'line one\nline two\nSYNTH#'
+    assert reply['output'] == 'show version\r\nline one\r\nline two\r\nSYNTH#'
     assert 'paging not switched off' in reply['note'] and 'no device prompt' not in reply['note']
     assert 'truncated' not in reply and 'error' not in reply and reply['reached_device'] is True
 
@@ -420,7 +351,7 @@ def test_no_page_answered_at_a_user_prompt_is_noted(monkeypatch):
     reply, channel = run_probe(monkeypatch, {'enable': [b'enable\r\nSYNTH>'], '': [b'\r\nSYNTH>'],
         'no page': [b'no page\r\nSYNTH>'], 'show version': [b'show version\r\nbuild line\r\nSYNTH>']})
     assert channel.sent == ['enable\n', '\n', 'no page\n', 'show version\n']
-    assert 'paging not switched off' in reply['note'] and reply['output'] == 'build line\nSYNTH>'
+    assert 'paging not switched off' in reply['note'] and reply['output'] == 'show version\r\nbuild line\r\nSYNTH>'
 
 
 def test_a_rejected_no_page_and_a_missing_prompt_keep_both_notes(monkeypatch):

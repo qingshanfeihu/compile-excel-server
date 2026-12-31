@@ -71,9 +71,15 @@ def batch_cli(session, command, *, binding, record):
 class RestBatch:
     """A trusted HTTPS session supplies authentication and the certified request/response codec."""
 
-    def __init__(self, session, codec):
+    def __init__(self, session, codec, *, path=None):
+        endpoint = path if path is not None else getattr(codec, 'batch_cli_path', None)
+        if endpoint is None:
+            endpoint = getattr(session, 'batch_cli_path', None)
+        if not isinstance(endpoint, str) or not endpoint:
+            raise ApiUnavailable()
         self.session = session
         self.codec = codec
+        self.path = endpoint
 
     def authorize_batch(self, binding):
         return self.session.authorize_batch(binding)
@@ -81,5 +87,5 @@ class RestBatch:
     def batch_cli(self, command, *, correlation):
         body = self.codec.encode(command)
         # The host and account are established by the session. Never pass a URL or credentials from a cell.
-        response = self.session.post_once('/rest/apv/batch_cli', body=body, correlation=correlation)
+        response = self.session.post_once(self.path, body=body, correlation=correlation)
         return self.codec.observe(response, correlation=correlation)

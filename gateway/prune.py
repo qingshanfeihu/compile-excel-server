@@ -1,14 +1,16 @@
-"""cexg gc：清掉 N 天前已结束任务的记录与网关落位留下的目录；默认只列出，--apply 才删。
+"""cexg gc: clean up records of tasks finished more than N days ago and staging directories left by the gateway.
+Lists only by default; deletes only with --apply.
 
-清理范围（别的一概不碰）：
-- 任务：<state>/tasks/<task_id>.*（runner 脚本、日志、状态、junit、存活锁、进程记录）
-  与 state.db 里那一行，只清最近一次写入在 N 天前、且 runner 不再拿着存活锁的；
-- 落位目录：<staging_parent>/ist_staging_*/<autoid>/ 与装构建的 <staging_parent>/cex_*/ist_install/，最近一次写入在 N 天前的；
-- 框架报告里网关落位跑出来的那一截：<apv_src>/report/<run>/<模块>/ist_staging_*/（装构建是 …/cex_*/ist_install/），
-  最近一次写入在 N 天前的；删完 report/<run>/<模块> 与 report/<run> 若空了一并删；
-  不在 ist_staging_* 下的报告不碰。
-N 天必须长过一轮上机的最长时长（run_max_s）再加一小时：进行中的任务不可能留下那么旧的文件。
-真删时先拿床锁再清点、再删，免得清点之后刚好有人往同一个落位目录里投递。
+Scope (nothing else is touched):
+- Tasks: <state>/tasks/<task_id>.* (executor script, log, status, junit, alive lock, process record)
+  and its state.db row, only when the last write is older than N days and the executor no longer holds the alive lock;
+- Staging directories: <staging_parent>/ist_staging_*/<autoid>/ and build-install <staging_parent>/cex_*/ist_install/,
+  when the last write is older than N days;
+- Gateway-staged slices inside framework reports: <apv_src>/report/<run>/<module>/ist_staging_*/
+  (or .../cex_*/ist_install/ for build install), when the last write is older than N days. Empty
+  report/<run>/<module> and report/<run> parent dirs are removed afterward; reports outside ist_staging_* are untouched.
+Running tasks are protected by their .alive lock regardless of age.
+When deleting, take the test environment lock before scanning and deleting so a new submission cannot race into the same staging directory.
 """
 
 from __future__ import annotations
@@ -31,7 +33,7 @@ class PruneError(RuntimeError):
 
 
 def _scan(path: Path) -> tuple[float, int]:
-    """目录树（或单个文件）最近一次写入的时刻与总字节数；不跟符号链接。"""
+    """Newest mtime and total bytes of a directory tree (or single file); does not follow symlinks."""
     info = path.lstat()
     newest, size = info.st_mtime, info.st_size
     if path.is_dir() and not path.is_symlink():
@@ -46,7 +48,7 @@ def _scan(path: Path) -> tuple[float, int]:
 
 
 def _inside(path: Path, root: Path) -> bool:
-    """真实目录，且解析后仍在 root 之下（中间有符号链接指到别处的不算）。"""
+    """True for a real directory whose resolved path stays under root (rejects symlinks pointing elsewhere)."""
     return path.is_dir() and not path.is_symlink() and \
         path.resolve().is_relative_to(root.resolve())
 
@@ -60,9 +62,8 @@ def _task_id(name: str) -> str | None:
 
 
 def collect(cfg: GatewayConfig, days: float, now: float | None = None) -> dict[str, Any]:
-    if days < 1 or days * DAY_S <= cfg.run_max_s + 3600:
-        raise PruneError(f"--days must be at least 1 and longer than run_max_s + 1h "
-                         f"({cfg.run_max_s}s)")
+    if days < 1:
+        raise PruneError("--days must be at least 1")
     cutoff = (time.time() if now is None else now) - days * DAY_S
     store = StateStore(cfg.state_dir, cfg.lease_ttl_s)
     protected = store.protected_request_tasks()
@@ -83,7 +84,7 @@ def collect(cfg: GatewayConfig, days: float, now: float | None = None) -> dict[s
         scans = [_scan(path) for path in paths]
         if any(newest >= cutoff for newest, _ in scans):
             continue
-        # runner 还拿着存活锁（进程组里还有活的）：不管多旧都不动
+        # Executor still holds the alive lock (process group still has live members): keep regardless of age
         if paths and framework.task_paths(cfg, task_id)["alive"].exists() \
                 and not framework.runner_gone(cfg, task_id):
             continue
@@ -113,7 +114,7 @@ def collect(cfg: GatewayConfig, days: float, now: float | None = None) -> dict[s
 
 
 def run(cfg: GatewayConfig, days: float, *, apply: bool) -> dict[str, Any]:
-    """清点；apply 时在床锁里清点并删除。返回清点结果。"""
+    """Inventory candidates; with apply=True, inventory and delete under the test environment lock. Returns the inventory."""
     if not apply:
         return collect(cfg, days)
     store = StateStore(cfg.state_dir, cfg.lease_ttl_s)

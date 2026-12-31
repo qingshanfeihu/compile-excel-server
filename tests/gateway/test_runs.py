@@ -70,13 +70,16 @@ def test_submit_rechecks_the_lease_after_taking_the_bed_lock(fake_env, tmp_path,
     gw = fake_env["gateway"]
     lease = _lease(gw)
 
-    def slow_literals():
-        # 抽凭据字面量那几十秒里租约过期、被 bob 接管
+    orig_grammar = gw.grammar
+
+    def slow_grammar():
+        # 冻结/读规则期间租约过期、被 bob 接管
+        grammar = orig_grammar()
         gw.state.expire_now_for_tests()
         gw.state.acquire("bob")
-        return frozenset({CRED_LITERAL})
+        return grammar
 
-    monkeypatch.setattr(gw, "credential_literals", slow_literals)
+    monkeypatch.setattr(gw, "grammar", slow_grammar)
     refused = _submit(gw, lease, tmp_path, "202609260000000093")
     assert refused["ok"] is False and "lease" in refused["error"], refused
     assert not list((fake_env["apv"] / "smoke_test" / "sdns").rglob("case.xlsx")), "不落位"

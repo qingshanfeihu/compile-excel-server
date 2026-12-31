@@ -1,15 +1,17 @@
-"""网关 HTTP 服务：MCP streamable HTTP 的请求/应答子集（POST /mcp，JSON-RPC 2.0），只用标准库。
+"""Gateway HTTP service: request/response subset of MCP streamable HTTP (POST /mcp, JSON-RPC 2.0), stdlib only.
 
-- 每个请求都要 `Authorization: Bearer <hub 的静态密钥>`，网关本地比对 SHA-256（gateway/auth.py），不回调
-  任何服务端；可带 X-Circle-Hub-Actor 说明替谁执行，只进审计和租约持有人；
-- 监听非回环地址时必须配 TLS（config 加载时已检查）；TLS 握手在每个连接自己的线程里做、带超时——
-  放在 accept() 里做，一个只连不说话的 TCP 连接就能卡住整个监听；
-- GET /healthz 不鉴权，只回 ok，不泄露任何床状态。
+- Every request requires `Authorization: Bearer <hub static secret>`, verified locally via SHA-256
+  (gateway/auth.py) with no server callback. Optional X-Circle-Hub-Actor names who it acts for and
+  enters audit logs and lease holders only.
+- Non-loopback listeners require TLS (checked when loading config). TLS handshakes run per connection
+  in its worker thread with a timeout so a silent TCP client in accept() cannot block the listener.
+- GET /healthz needs no auth and returns only ok without leaking test-environment state.
 """
 
 from __future__ import annotations
 
 import json
+import socket
 import ssl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -18,10 +20,7 @@ from .auth import ACTOR_HEADER, ActorError, AuthError
 from .tools import TOOL_SPECS, Caller, Gateway, ToolError
 
 PROTOCOL_VERSION = "2025-06-18"
-SERVER_INFO = {"name": "compile-excel-gateway", "version": "0.6.12"}
-# A workbook of MAX_XLSX_BYTES arrives base64-coded, a third larger, inside the JSON request, so the body
-# limit stays twice the workbook limit (it was 64 MiB against 32 MiB).
-MAX_BODY = 256 * 1024 * 1024
+SERVER_INFO = {"name": "compile-excel-gateway", "version": "0.6.14"}
 HANDSHAKE_TIMEOUT_S = 10.0
 IDLE_TIMEOUT_S = 60.0
 
@@ -39,9 +38,11 @@ def handle_rpc(gateway: Gateway, caller: Caller, message: Any) -> dict[str, Any]
         return _rpc_error(None, -32600, "invalid request")
     method = message.get("method")
     msg_id = message.get("id")
-    params = message.get("params") or {}
+    params = {} if message.get("params") is None else message.get("params")
+    if not isinstance(params, dict):
+        return _rpc_error(msg_id, -32602, "params must be an object")
     if method == "initialize":
-        requested = params.get("protocolVersion") if isinstance(params, dict) else None
+        requested = params.get("protocolVersion")
         return _rpc_result(msg_id, {"protocolVersion": requested or PROTOCOL_VERSION,
                                     "capabilities": {"tools": {"listChanged": False}},
                                     "serverInfo": SERVER_INFO})
@@ -61,11 +62,14 @@ def handle_rpc(gateway: Gateway, caller: Caller, message: Any) -> dict[str, Any]
             pass
         return _rpc_result(msg_id, listing)
     if method == "tools/call":
-        if not isinstance(params, dict) or not isinstance(params.get("name"), str):
+        if not isinstance(params.get("name"), str):
             return _rpc_error(msg_id, -32602, "tools/call needs a tool name")
+        call_args = {} if params.get("arguments") is None else params.get("arguments")
+        if not isinstance(call_args, dict):
+            return _rpc_error(msg_id, -32602, "arguments must be an object")
         try:
-            outcome = gateway.call(caller, params["name"], params.get("arguments") or {})
-        except Exception as exc:  # noqa: BLE001 — 工具边界：只回类型，细节进审计
+            outcome = gateway.call(caller, params["name"], call_args)
+        except Exception as exc:  # noqa: BLE001 — tool boundary: return type only, details go to audit
             gateway.audit("tool_crashed", tool=params["name"], subject=caller.subject,
                           error=type(exc).__name__)
             outcome = {"ok": False, "error": f"internal error ({type(exc).__name__})"}
@@ -81,9 +85,9 @@ def make_handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         server_version = "cexg"
         sys_version = ""
-        timeout = IDLE_TIMEOUT_S   # 连上不发请求（或请求体发一半）的连接到点就断，不永远占一个线程
+        timeout = IDLE_TIMEOUT_S   # Drop idle or half-sent connections so they do not hold a thread forever
 
-        def log_message(self, fmt: str, *args: Any) -> None:  # 不把请求行（可能含路径参数）打到 stderr
+        def log_message(self, fmt: str, *args: Any) -> None:  # Do not print request lines (may contain path params) to stderr
             return
 
         def _send(self, status: int, body: dict[str, Any] | list | None,
@@ -132,8 +136,8 @@ def make_handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 length = 0
-            if length <= 0 or length > MAX_BODY:
-                self._send(413 if length > MAX_BODY else 400, {"error": "bad request body size"})
+            if length <= 0:
+                self._send(400, {"error": "bad request body size"})
                 return
             try:
                 message = json.loads(self.rfile.read(length).decode("utf-8"))
@@ -152,14 +156,15 @@ def make_handler(gateway: Gateway) -> type[BaseHTTPRequestHandler]:
 
 class GatewayHTTPServer(ThreadingHTTPServer):
     handshake_timeout = HANDSHAKE_TIMEOUT_S
+    request_queue_size = max(128, getattr(socket, "SOMAXCONN", 128))
 
     def finish_request(self, request: Any, client_address: Any) -> None:
-        """每个连接的工作线程里：先在超时内完成 TLS 握手，失败就只丢这一个连接。"""
+        """In each connection's worker thread: finish the TLS handshake within timeout, dropping only this connection on failure."""
         if isinstance(request, ssl.SSLSocket):
             request.settimeout(self.handshake_timeout)
             try:
                 request.do_handshake()
-            except OSError:   # 超时、对端乱发、半路断开（ssl.SSLError 也是 OSError）
+            except OSError:   # timeout, garbage, or mid-handshake disconnect (ssl.SSLError is an OSError)
                 return
         super().finish_request(request, client_address)
 
@@ -171,7 +176,7 @@ def build_server(gateway: Gateway) -> ThreadingHTTPServer:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(str(cfg.tls_cert), str(cfg.tls_key))
-        # accept() 不握手：握手挪到 finish_request（工作线程）里
+        # Do not handshake in accept(); defer it to finish_request (worker thread)
         httpd.socket = context.wrap_socket(httpd.socket, server_side=True,
                                            do_handshake_on_connect=False)
     return httpd

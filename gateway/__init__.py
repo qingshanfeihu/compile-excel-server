@@ -1,1 +1,1 @@
-"""compile-excel 跳板机网关（cexg）：单床租约、上机前闸、提交与结果、只读探测、两步确认的设备初始化。"""
+"""compile-excel jumphost gateway (cexg): single test-environment lease, pre-execution gate, submission and results, read-only probes, and two-step device initialization."""

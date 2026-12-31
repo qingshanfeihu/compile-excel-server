@@ -1,14 +1,17 @@
-"""审计日志哈希链：服务端与网关共用（只用标准库）。
+"""Audit log hash chain shared by the server and the gateway (standard library only).
 
-每行是一条 JSON 记录，带 `prev` 字段 = 上一行原始字节（含换行前的全部内容，含 hmac 后缀）的
-SHA-256；第一行的 prev 是 64 个 0。改动或删除中间任意一行，下一行的 prev 就对不上。
-服务端有实例密钥时，行尾另附 `\\thmac=<hex>`（HMAC-SHA256，覆盖 `\\t` 之前的 JSON），
-防的是没有密钥的人重算整条链。
+Each line is a JSON record with `prev` equal to the SHA-256 of the previous line's raw bytes
+(everything before the newline, including any hmac suffix). The first line uses 64 zeroes.
+Editing or deleting any line breaks the next line's `prev`.
+When the server has an instance key, it appends `\\thmac=<hex>` (HMAC-SHA256 over the JSON
+before `\\t`) so someone without the key cannot recompute the chain.
 
-哈希链只能证明"链上的行没被改过"，证明不了"末尾没被截掉"：截尾需要把最新一行的哈希
-另存到别处（例如定期记进外部系统），这里不做。
+A hash chain proves only that chained lines were not modified; it cannot prove the tail was
+not truncated. Detecting truncation requires storing the latest hash elsewhere (for example,
+periodically in an external system), which is not done here.
 
-升级前写下的旧行没有 prev：校验时允许它们出现在链开始之前，链一旦开始，之后每行都必须接上。
+Legacy lines written before the upgrade have no `prev`. Verification allows them before the
+chain starts; once the chain begins, every following line must link to it.
 """
 
 from __future__ import annotations
@@ -53,7 +56,7 @@ def _last_line(path: Path) -> str | None:
 
 
 class AuditChain:
-    """追加式审计写入器。线程安全；同一文件只应有一个进程在写。"""
+    """Append-only audit writer. Thread-safe; only one process should write to a given file."""
 
     def __init__(self, path: Path, key: Callable[[], bytes | None] | bytes | None = None):
         self.path = Path(path)
@@ -80,7 +83,7 @@ class AuditChain:
 
 
 def verify(path: Path, key: bytes | None = None) -> dict[str, Any]:
-    """逐行复核：prev 链、（给了密钥时）hmac。返回第一处问题的行号（从 1 起）。"""
+    """Verify line by line: the prev chain and (when key is given) hmac. Returns the 1-based line number of the first problem."""
     path = Path(path)
     if not path.is_file():
         return {"ok": True, "lines": 0, "chained": 0, "legacy": 0}

@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""cexg：跳板机网关入口。
+"""cexg: jumphost gateway CLI entrypoint.
 
-  cexg serve  --config gateway.toml     前台运行（systemd 用）
-  cexg check  --config gateway.toml     配置与框架自检（不碰设备）
-  cexg sample-config                    打印配置样例
-  cexg audit-verify --config gateway.toml   复核审计日志哈希链
+  cexg serve  --config gateway.toml          Run in foreground (for systemd)
+  cexg check  --config gateway.toml          Check config and framework (no device access)
+  cexg sample-config                         Print the sample config
+  cexg audit-verify --config gateway.toml    Verify the audit log hash chain
   cexg gc --config gateway.toml [--days 30] [--apply]
-                                        列出（--apply 才删）N 天前已结束任务的记录、落位目录与
-                                        网关落位跑出来的框架报告（report/*/*/ist_staging_*）
+                                             List (delete only with --apply) records, staging
+                                             directories, and gateway-staged framework reports
+                                             (report/*/*/ist_staging_*) for finished tasks older than N days
 
-配置里的路径与口令文件都在跳板机本机；网关不读任何 environment 文件。
+All paths and credential files in the config are local to the jumphost; the gateway reads no environment file.
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ import gateway  # noqa: E402
 from gateway.config import ConfigError, load  # noqa: E402
 from gateway.state import JournalError  # noqa: E402
 
-# 按包的位置找样例：源码运行与 PyInstaller 打包后（数据文件在 _internal/gateway/）都对
+# Locate the sample relative to the package: works from source and from PyInstaller (_internal/gateway/).
 SAMPLE = Path(gateway.__file__).resolve().parent / "gateway.example.toml"
 
 
@@ -49,7 +50,6 @@ def cmd_check(config: Path, *, upgrade: bool = False) -> int:
         ok = all(check["ok"] for check in checks)
         print(json.dumps({"ok": ok, "checks": checks, "case_count": len(cases)}, ensure_ascii=False))
         return 0 if ok else 2
-
     from gateway.auth import check_secret_file
 
     try:

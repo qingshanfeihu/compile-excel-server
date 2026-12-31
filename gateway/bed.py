@@ -1,12 +1,17 @@
-"""本床拓扑事实（network_topology.json）：网关就在跳板机上，本机取事实、按 InfoTest 生成器同一套纯函数合成。
+"""Topology facts for this test environment (network_topology.json): the gateway runs on the jumphost,
+collects local facts, and synthesizes them with the same pure functions as the InfoTest generator.
 
-编写阶段的判据（可达性、VIP 选取、触发机与目标同段、真实服务器地址）都读这份文件
-（引擎 env_facts）。InfoTest 由工作站经跳板机一跳 ssh 采集；这里网关自己采：
-- 跳板机本机：``ip -o addr show``（二层域）与 ``arp -an``（只进观察）；
-- conf ``[env]`` 里的各台主机：代理用框架自己的字面凭据登上去取 ``ip -o addr show``；
-- 被测设备（CLI，不吃 ip 命令）：经只读探测取 ``show ip address``，作为绑定到本床
-  ``ssh_ips`` 的 overlay 交给合成。探不到的设备只进观察，不拿别的床的地址充数。
-合成函数来自 cex_core（InfoTest scripts/gen_network_topology.py 的抽取副本），不重写。
+Authoring checks (reachability, VIP choice, trigger-host/target subnet match, real server address)
+read this file (engine env_facts). InfoTest collects over one SSH hop from a workstation through
+the jumphost; this gateway collects directly:
+- Local jumphost: ``ip -o addr show`` (L2 domains) and ``arp -an`` (observation only);
+- Hosts in conf ``[env]``: the agent logs in with the framework's literal credentials and runs
+  ``ip -o addr show``;
+- Devices under test (CLI without ``ip``): read-only probe ``show ip address``, passed to the
+  synthesizer as an overlay bound to this test environment's ``ssh_ips``. Unreachable devices
+  go to observations only; addresses from another test environment are never substituted.
+Synthesis functions come from cex_core (extracted from InfoTest scripts/gen_network_topology.py),
+without rewriting them.
 """
 
 from __future__ import annotations
@@ -20,27 +25,34 @@ import subprocess
 import sys
 from typing import Any, Callable
 
+from . import framework
 from .config import GatewayConfig
 
 _ADDR_LINE = re.compile(r'^ip address "(?P<port>[^"]+)"\s+(?P<ip>\S+)\s+(?P<mask>\S+)\s*$')
 
 
 def _generator():
-    """抽取来的引擎按顶层包名 ``cex_core`` 自引用；网关里它是 ``gateway.vendor.cex_core``。"""
+    """The extracted engine imports itself as top-level ``cex_core``; in the gateway it lives at ``gateway.vendor.cex_core``."""
     if "cex_core" not in sys.modules:
         sys.modules["cex_core"] = importlib.import_module("gateway.vendor.cex_core")
     return importlib.import_module("cex_core.engine.scripts.gen_network_topology")
 
 
-def _local(argv: list[str]) -> str:
+def _local(argv: list[str]) -> dict[str, Any]:
     try:
-        return subprocess.run(argv, capture_output=True, text=True, timeout=15).stdout
-    except (OSError, subprocess.TimeoutExpired):
-        return ""
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raw_out, raw_err = getattr(exc, "stdout", None), getattr(exc, "stderr", None)
+        return {
+            "error": f"{type(exc).__name__}: {exc}",
+            "stdout": raw_out.decode("utf-8", "replace") if isinstance(raw_out, bytes) else (raw_out or ""),
+            "stderr": raw_err.decode("utf-8", "replace") if isinstance(raw_err, bytes) else (raw_err or ""),
+        }
+    return {"returncode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
 
 
 def parse_show_ip_address(text: str) -> dict[str, dict[str, str]]:
-    """``show ip address`` → {端口: {"ipv4": cidr, "ipv6": cidr}}（APV CLI 的回显形态）。"""
+    """``show ip address`` -> {port: {"ipv4": cidr, "ipv6": cidr}} (APV CLI output format)."""
     ports: dict[str, dict[str, str]] = {}
     for line in text.splitlines():
         m = _ADDR_LINE.match(line.strip())
@@ -60,7 +72,7 @@ def parse_show_ip_address(text: str) -> dict[str, dict[str, str]]:
 
 
 def apv_overlay(gen: Any, conf: Any, show_ip: dict[int, str]) -> dict[str, Any]:
-    """探到的被测设备接口，写成绑定到本床 conf ssh_ips 的 overlay（合成函数只接受这样的）。"""
+    """Build an overlay of probed device interfaces bound to this test environment's conf ssh_ips (the only form synthesis accepts)."""
     devices = []
     for index, ip in enumerate(conf.device_ips):
         text = show_ip.get(index)
@@ -101,26 +113,91 @@ def interface_fingerprint(gen: Any, conf: Any, hosts: dict[str, Any],
 
 
 def collect(cfg: GatewayConfig, *, hosts: Callable[[dict[str, str]], dict[str, Any]],
-            probe_show_ip: Callable[[int], str], reachable: Callable[[str], bool]) -> dict[str, Any]:
+            probe_show_ip: Callable[[int], str | dict[str, Any]],
+            reachable: Callable[[str], bool]) -> dict[str, Any]:
     gen = _generator()
     raw = cfg.conf_path.read_text(encoding="utf-8", errors="replace")
-    conf_text = "\n".join(line for line in raw.splitlines()
-                          if not line.strip().startswith(("<<<<<<", "======", ">>>>>>")))
-    conf = gen.parse_conf(conf_text)
-    addresses = gen.parse_ip_addr(_local(["ip", "-o", "addr", "show"]))
-    neighbors = gen.parse_arp(_local(["arp", "-an"]))
+    conflicts = [n for n, ln in enumerate(raw.splitlines(), 1)
+                 if ln.strip().startswith(("<<<<<<", "======", ">>>>>>"))]
+    if conflicts:
+        raise ValueError(f"framework conf has git conflict marker(s) at line(s) {conflicts}: {cfg.conf_path.name}")
+    conf = gen.parse_conf(raw)
+    host_errors: dict[str, Any] = {}
+
+    def read_local(key: str, argv: list[str]) -> str:
+        res = _local(argv)
+        if isinstance(res, str):
+            return res
+        rc = res.get("returncode")
+        stderr = res.get("stderr") if isinstance(res.get("stderr"), str) else ""
+        if res.get("error") or (rc is not None and rc != 0) or stderr.strip():
+            host_errors[key] = {k: res[k] for k in ("error", "returncode", "stderr", "stdout") if k in res}
+            return ""
+        return res.get("stdout") or ""
+
+    addresses = gen.parse_ip_addr(read_local("jumphost_ip", ["ip", "-o", "addr", "show"]))
+    neighbors = gen.parse_arp(read_local("jumphost_arp", ["arp", "-an"]))
     domains = gen.group_l2_domains(addresses, neighbors)
 
     probed = hosts(dict(conf.hosts))
-    host_addresses = {name: gen.parse_ip_addr(v["output"])
-                      for name, v in probed.items() if v.get("output")}
+    host_addresses: dict[str, Any] = {}
+    for name, v in sorted(probed.items()):
+        exit_code = v.get("exit_code")
+        stderr = v.get("stderr") if isinstance(v.get("stderr"), str) else ""
+        has_bad_exit = exit_code is not None and exit_code != 0
+        has_stderr = bool(stderr.strip())
+        if v.get("error") or v.get("truncated") or has_bad_exit or has_stderr:
+            if v.get("error") and not (has_bad_exit or has_stderr or v.get("truncated")):
+                host_errors[name] = v["error"]
+            else:
+                host_errors[name] = {
+                    k: v[k] for k in ("error", "exit_code", "stderr", "truncated", "note", "stdout", "output")
+                    if k in v
+                }
+            continue
+        if v.get("output"):
+            host_addresses[name] = gen.parse_ip_addr(v["output"])
     show_ip: dict[int, str] = {}
     unreachable_apv: list[str] = []
+    device_probe_errors: dict[str, dict[str, Any]] = {}
+    device_probe_notes: dict[str, str] = {}
+    device_probe_meta: dict[int, dict[str, Any]] = {}
+    probe_keys = ("error", "truncated", "note", "syntax_error", "reached_device", "output",
+                  "raw_output", "raw_output_encoding", "raw_output_base64",
+                  "tried_addresses", "address_used", "observed_serial", "expected_serial",
+                  "serial_check", "serial_verified")
+    meta_keys = ("address_used", "tried_addresses", "serial_verified")
     for index, ip in enumerate(conf.device_ips):
-        if reachable(ip):
-            show_ip[index] = probe_show_ip(index)
+        name = conf.device_names[index] if index < len(conf.device_names) else f"APV{index}"
+        candidates = framework.device_candidate_ips(cfg, index, ip, conf.device_names)
+        if any(reachable(cand) for cand in candidates):
+            probed_apv = probe_show_ip(index)
+            if isinstance(probed_apv, dict):
+                if (probed_apv.get("error") or probed_apv.get("truncated")
+                        or probed_apv.get("syntax_error") or probed_apv.get("reached_device") is False):
+                    device_probe_errors[name] = {
+                        "ip": ip, **{k: probed_apv[k] for k in probe_keys if k in probed_apv},
+                    }
+                else:
+                    if probed_apv.get("note"):
+                        device_probe_notes[name] = probed_apv["note"]
+                    meta = {k: probed_apv[k] for k in meta_keys if k in probed_apv}
+                    if meta:
+                        device_probe_meta[index] = meta
+                    show_ip[index] = probed_apv.get("output") or ""
+            else:
+                show_ip[index] = probed_apv
         else:
             unreachable_apv.append(ip)
+            device_probe_errors[name] = {
+                "ip": ip,
+                "error": "all candidate addresses unreachable",
+                "reached_device": False,
+                "tried_addresses": [
+                    {"ip": cand, "role": "primary" if pos == 0 else "backup", "reachable": False}
+                    for pos, cand in enumerate(candidates)
+                ],
+            }
 
     live = apv_overlay(gen, conf, show_ip)
     topology = gen.build_topology(conf=conf, jumphost_addresses=addresses, domains=domains,
@@ -142,7 +219,8 @@ def collect(cfg: GatewayConfig, *, hosts: Callable[[dict[str, str]], dict[str, A
         matched = bound and entries == readings
         probes.append({"device_index": index, "name": name, "output": bool(show_ip.get(index)),
                        "interfaces": len(readings[0]["interfaces"]) if len(readings) == 1 else 0,
-                       "management_ip_matched": bound, "topology_matched": matched})
+                       "management_ip_matched": bound, "topology_matched": matched,
+                       **device_probe_meta.get(index, {})})
         if matched:
             verified.add(name)
     observation = {
@@ -152,10 +230,12 @@ def collect(cfg: GatewayConfig, *, hosts: Callable[[dict[str, str]], dict[str, A
         "host_key_mismatch_devices": sorted(gen.canonical_device_name(k)
                                             for k, v in probed.items()
                                             if v.get("error") == "host_key_mismatch"),
-        "host_errors": {k: v["error"] for k, v in sorted(probed.items()) if v.get("error")},
+        "host_errors": host_errors,
         "unreachable_devices": unreachable_apv,
         "unregistered_neighbours": gen.unregistered_neighbours(domains, neighbors,
                                                                topology["devices"]),
+        **({"device_probe_errors": device_probe_errors} if device_probe_errors else {}),
+        **({"device_probe_notes": device_probe_notes} if device_probe_notes else {}),
     }
     topology["_bed"] = {"conf": cfg.conf_name, "build": cfg.build}
     text = json.dumps(topology, ensure_ascii=False, indent=2) + "\n"

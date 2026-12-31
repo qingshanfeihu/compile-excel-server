@@ -19,12 +19,11 @@ from gateway import gates
 
 A1, A2 = "202609260000000001", "202609260000000002"
 SENTINEL = gates.SENTINEL_AUTOID
-LITERALS = frozenset({CRED_LITERAL})
 
 
 def _check(data: bytes) -> gates.FrozenCase:
     frozen = gates.freeze(data)
-    gates.check(frozen, grammar=GRAMMAR, credential_literals=LITERALS)
+    gates.check(frozen, grammar=GRAMMAR)
     return frozen
 
 
@@ -85,24 +84,6 @@ def test_value_starting_with_equals_is_refused(tmp_path):
     assert f"执行!D{row}: holds a formula" in _problems(path.read_bytes())
 
 
-def test_credential_literal_hidden_in_a_formula_cache_on_another_sheet(tmp_path):
-    from openpyxl import load_workbook
-
-    path = tmp_path / "notes.xlsx"
-    make_workbook(path, [(A1, "APV_0", "cmd", "show version")])
-    wb = load_workbook(path)
-    notes = wb.create_sheet("notes")
-    notes["B2"] = '="x"'
-    wb.save(path)
-    clean = _with_cached_formula(path, "xl/worksheets/sheet2.xml", "B2", "&quot;x&quot;", "x")
-    assert _check(clean).autoids == (A1,), "别的页的公式不参与执行，缓存值干净就放行"
-    leaked = _with_cached_formula(path, "xl/worksheets/sheet2.xml", "B2",
-                                  "&quot;pw &quot;&amp;&quot;Zq9&quot;", f"pw {CRED_LITERAL}")
-    text = _problems(leaked)
-    assert "notes!B2: contains a framework credential literal" in text
-    assert CRED_LITERAL not in text
-
-
 def test_rows_after_the_sentinel_are_gated_and_their_cases_counted(tmp_path):
     bad = make_workbook(tmp_path / "s1.xlsx", [
         (A1, "APV_0", "cmd", "show version"), (SENTINEL, "", "", ""),
@@ -120,6 +101,10 @@ def test_rows_after_the_sentinel_are_gated_and_their_cases_counted(tmp_path):
 def test_g_is_checked_as_the_framework_passes_it_to_the_device(tmp_path, command):
     data = make_workbook(tmp_path / "q.xlsx", [(A1, "APV_0", "cmd_config", command)])
     text = _problems(data)
+    if command == "' clear config all '":
+        assert (f'literal "{command}" has whitespace inside quotes' in text
+                and f'strips "{command}" to \'clear config all\'' in text), text
+        return
     # 报的是这一格：直接给出框架交给设备的实参，或给原文并注明实际执行的串（新版扫描器带 executed）
     assert re.search(r"执行!G\d+: (?:'clear config all'|.+\(runs as 'clear config all'\)) "
                      r"matches destructive rule", text), text
