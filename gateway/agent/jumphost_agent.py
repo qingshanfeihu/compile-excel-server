@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""jumphost_agent：在测试框架自带的 py38 里执行的小代理（由网关子进程调用）。
+"""jumphost_agent: small helper executed in the test framework's py38 (invoked as a gateway subprocess).
 
-只做需要框架运行环境的事：
-- probe：SSH 到设备执行一条只读命令（paramiko，框架环境自带）；
-- results：查结果库（给了口令就用 pymysql 直连，否则借框架自己的 lib.mysqldb.Result_DB）；
-- hosts：用框架自己的字面凭据登床内主机取接口地址（拓扑事实），主机密钥首见即钉。
-请求是 stdin 上的一个 JSON（含凭据，不进命令行参数）；结果是 stdout 最后一行 JSON。
-必须兼容 Python 3.8：不用 3.9+ 语法。
-合并自 InfoTest device_mcp_server/tools.py 的 probe_show 与 result_db.py。
+Handles only work requiring the framework runtime:
+- probe: SSH to a device and run one read-only command (paramiko from the framework env);
+- results: query the result database (pymysql directly if given a password, else the framework's lib.mysqldb.Result_DB);
+- hosts: log into hosts in this test environment with the framework's literal credentials to read interface addresses
+  (topology facts), pinning host keys on first sight.
+Requests arrive as one JSON object on stdin (credentials stay out of CLI args); the result is the last line of stdout as JSON.
+Must stay compatible with Python 3.8 (no 3.9+ syntax).
+Merged from InfoTest device_mcp_server/tools.py probe_show and result_db.py.
 """
 
 from __future__ import print_function
@@ -18,17 +19,21 @@ import sys
 import time
 import codecs
 import base64
+from urllib.parse import unquote, urlsplit
 
-# 设备提示符：缓冲区最后一行以 # 或 > 结尾（锚在缓冲区末尾，回显中间的 '#' 不算）
-_PROMPT_END = re.compile(r"(?:^|[\r\n])([^\r\n]*?)(?:\([^)\r\n]*\))?[#>][ \t]*$")
-_PASSWORD_END = re.compile(r"(?:^|[\r\n])[^\r\n]*assword:?[ \t]*$", re.I)
-# 分页提示行：设备实际画的是“换行、空格、--More--、空格”（网关留存的真实回答里就是这个形状），
-# 所以标记前允许空白；锚在缓冲区末尾，输出中间的字面 --More-- 不算。
-_PAGER_LINE = re.compile(r"(?:^|[\r\n])([ \t]*--More--[ \t\b]*)$", re.I)
+# Device prompt: final buffer line ends with # or > (anchored at buffer end so a mid-echo '#' does not match)
+_PROMPT_END = re.compile(r"(?:^|[\r\n])([^\r\n]*?)(?:\([^)\r\n]*\))?[#>][ \t]*\Z")
+_PASSWORD_END = re.compile(r"(?:^|[\r\n])[^\r\n]*assword:?[ \t]*\Z", re.I)
+# Pager line: devices render "<newline><spaces>--More--<spaces>" (as seen in retained gateway replies),
+# so leading whitespace is allowed; anchored at buffer end so a literal --More-- inside output does not match.
+_PAGER_LINE = re.compile(r"(?:^|[\r\n])([ \t]*--More--[ \t\b]*)\Z", re.I)
 _PAGER_WIDTH = len("--More--")
-PROMPT_WAIT_S = 5.0      # 登录后与 enable/no page 各等多久提示符
-COMMAND_WAIT_S = 45.0    # 探测命令本身最多等多久（大输出分好几块到）
-QUIET_S = 0.3            # 看到提示符后再静候这么久没有新数据才算收完
+PROMPT_WAIT_S = 5.0      # Wait time for prompt after login, enable, and no page
+COMMAND_WAIT_S = 45.0    # Probe command silence timeout (resets whenever new data arrives)
+HOST_PROBE_SILENCE_S = 25.0  # Host read-only probe silence timeout (resets whenever new data arrives)
+QUIET_S = 0.3            # Wait this long with no new data after seeing a prompt before treating output as complete
+_SERIAL_RE = re.compile(r"^\s*serial(?:\s+(?:number|no\.?|#))?\s*[:=]\s*([A-Za-z0-9._-]+)\s*$", re.I | re.M)
+_SHOW_VERSION_RE = re.compile(r"^(?:show|get)\s+version\b", re.I)
 
 
 def normalize_build_name(build_name):
@@ -49,15 +54,34 @@ def bare_autoid(case_id):
     s = str(case_id).strip()
     if s.startswith("test_"):
         s = s[len("test_"):]
-    m = re.match(r"^(.+?)\.[A-Za-z]+$", s)
+    m = re.match(r"^(.+?)\.[A-Za-z]+\Z", s)
     if m:
         s = m.group(1)
     return s
 
 
+def _url_owned(url, marker, owned):
+    if marker is None or not url:
+        return False
+    path = urlsplit(url).path
+    if (not path.startswith("/") or "\\" in path or "\\" in unquote(path)
+            or ".." in path.split("/") or ".." in unquote(path).split("/")):
+        return False
+    idx = path.find("/report/")
+    if idx < 0:
+        return False
+    from_report = path[idx:]
+    if not from_report.startswith(marker):
+        return False
+    if owned is not None:
+        target = from_report if owned.startswith("/report/") else from_report[len(marker) - 1:]
+        return target == owned[:-1] or target.startswith(owned)
+    return True
+
+
 def op_results(req):
     table = normalize_build_name(str(req["build"]))
-    if not re.match(r"^[A-Za-z0-9_.]+$", table):
+    if not re.match(r"^[A-Za-z0-9_.]+\Z", table):
         return {"error": "build name does not map to a safe table name"}
     bare = [bare_autoid(c) for c in req.get("case_ids") or []]
     if not bare:
@@ -95,24 +119,36 @@ def op_results(req):
         database = Result_DB.__new__(Result_DB)
         database.configer = config
         rows = database.db_exec([(sql, params)]) or []
-    # 同一构建表里一案可能有多行（别的床、上一轮）；只认 url 落在本次运行报告目录下的那行
+    # One build table may hold multiple rows per case (other test environments or prior runs); keep only rows whose url is in this run's report dir without overwriting duplicates
     marker = "/report/%s/" % req["run_dir"] if req.get("run_dir") else None
     owned = '/' + req['report_path'].strip('/') + '/' if req.get('report_path') else None
-    results, ignored, ambiguous = {}, 0, set()
+    grouped, ignored = {}, 0
     for row in rows:
         case_id, result = row[0], row[1]
-        url = str(row[2] or "") if len(row) > 2 else ""
-        if marker is None or marker not in url or (owned is not None and owned not in url):
+        url = "" if len(row) <= 2 or row[2] is None else str(row[2])
+        if not _url_owned(url, marker, owned):
             ignored += 1
             continue
-        key = bare_autoid(case_id)
-        if key in results:
-            ambiguous.add(key)
-        results[key] = str(result)
-    if ambiguous:
-        return {"error": "the same task has multiple result rows for a case",
-                "ambiguous_count": len(ambiguous), "ignored_rows": ignored, "results": {}}
-    return {"results": results, "ignored_rows": ignored}
+        cid = bare_autoid(case_id)
+        val = None if result is None else str(result)
+        grouped.setdefault(cid, []).append({"case_id": case_id, "result": val, "url": url})
+    results, conflicts, duplicate_rows = {}, {}, {}
+    for cid, matched in grouped.items():
+        distinct = {item["result"] for item in matched}
+        if len(matched) == 1:
+            results[cid] = matched[0]["result"]
+        elif len(distinct) == 1:
+            results[cid] = matched[0]["result"]
+            duplicate_rows[cid] = matched
+        else:
+            results[cid] = "INCONCLUSIVE"
+            conflicts[cid] = matched
+    out = {"results": results, "ignored_rows": ignored}
+    if conflicts:
+        out["conflicts"] = conflicts
+    if duplicate_rows:
+        out["duplicate_rows"] = duplicate_rows
+    return out
 
 
 class _CsiView(object):
@@ -174,11 +210,10 @@ class _CsiView(object):
         return remaining
 
 
-# The scan window of read_until_prompt, not a limit on what is read: every byte of the output is kept in
-# prefix_chunks and returned. The prompt and pager patterns are anchored at the end of the output, so only its
-# last lines matter; without the window every read scans everything received so far again. Measured with 8 MiB
-# of output (thread CPU time): 0.02 s with the window and 9.1 s without it, a growth of 8.1 against 53.8 for
-# eight times the output. test_read_until_prompt_cost_grows_in_proportion_to_the_output pins the growth.
+# How much of the tail read_until_prompt keeps in the string it searches for a prompt or a pager marker.
+# Nothing is discarded or cut: older output sits in prefix_chunks and _join_output returns every byte read.
+# Without this window the two end-anchored patterns scan the whole buffer on every chunk (for 8 MiB, 9.1 s
+# against 0.02 s with the window).
 _TAIL_KEEP = 8192
 _TAIL_COMPACT = 16384
 
@@ -227,8 +262,10 @@ def _erase_forms(drawn):
     return tuple(forms)
 
 
-def read_until_prompt(chan, prompt, timeout, quiet=None, raw=None, raw_bytes=None):
-    """Read one frame, preserving wire bytes while interpreting pager controls."""
+def read_until_prompt(chan, prompt, timeout, quiet=None, raw=None, raw_bytes=None, meta=None):
+    """Read one frame, preserving wire bytes while interpreting pager controls.
+
+    The timeout is a silence wait: every non-empty chunk restarts the deadline."""
     quiet = QUIET_S if quiet is None else quiet
     decoder = codecs.getincrementaldecoder("utf-8")("replace")
     view = _CsiView()
@@ -247,6 +284,7 @@ def read_until_prompt(chan, prompt, timeout, quiet=None, raw=None, raw_bytes=Non
             if not data:
                 eof = True
                 break
+            end = time.monotonic() + timeout
             if raw_bytes is not None:
                 raw_bytes.append(data)
             text = decoder.decode(data)
@@ -299,6 +337,9 @@ def read_until_prompt(chan, prompt, timeout, quiet=None, raw=None, raw_bytes=Non
         tail_buf = _compact_tail(prefix_chunks, tail_buf + extra)
     window, _ = _search_window(prefix_chunks, tail_buf)
     complete = eof and not incomplete_utf8 and not incomplete_csi and not awaiting_page and bool(prompt.search(window))
+    if meta is not None:
+        meta["eof"] = eof
+        meta["complete"] = complete
     return _join_output(prefix_chunks, tail_buf), complete
 
 
@@ -380,7 +421,7 @@ _SHOW_LINE = re.compile(r"^(?:show|get)\b", re.I)
 def _is_prompt_line(line, prompt):
     """A line that is only the device prompt, including the learned host name and its mode suffix."""
     stripped = line.strip()
-    return bool(stripped and (prompt.search("\n" + stripped) or re.match(r"^\S*[#>]$", stripped)))
+    return bool(stripped and (prompt.search("\n" + stripped) or re.match(r"^\S*[#>]\Z", stripped)))
 
 
 def _is_caret_error(text, cmd, prompt):
@@ -391,36 +432,38 @@ def _is_caret_error(text, cmd, prompt):
     while kept and (not kept[-1].strip() or _is_prompt_line(kept[-1], prompt)):
         kept.pop()
     core = "\n".join(kept).strip()
-    return bool(core and re.match(r"^\^+$", core))
+    return bool(core and re.match(r"^\^+\Z", core))
 
 
 def _retry_at_higher_level(chan, prompt, cmd, apv_src, notes):
     """Repeat a show command that the device refused at this level, in engineer mode and then in config mode.
 
     The engineer-mode challenge is answered by the framework's own helper (lib/apv/eng_challenge.py in apv_src);
-    where the framework has none, nothing is sent. Returns (output, complete, wire_bytes) of the attempt the
-    device accepted, or None when none was; the original answer then stands. The session is left at the
-    level it started from."""
-    eng_dir = apv_src.rstrip("/") + "/lib/apv"
-    if eng_dir not in sys.path:
-        sys.path.append(eng_dir)
+    where the framework has none, nothing is sent. Never sends 'config ter force': a read-only probe must not
+    take configuration mode from another session. Returns (output, complete, wire_bytes, meta) of the attempt the
+    device accepted, or None when none was; the original answer then stands."""
+    eng_file = apv_src.rstrip("/") + "/lib/apv/eng_challenge.py"
     try:
-        from eng_challenge import generate_response
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("_cexg_eng_challenge", eng_file)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        generate_response = mod.generate_response
     except Exception:
         return None
     chan.send("conf ter\n")
     cfg_reply, cfg_ok = read_until_prompt(chan, prompt, PROMPT_WAIT_S)
-    if cfg_ok and "(config)#" not in cfg_reply:
-        chan.send("config ter force\n")
-        cfg_reply, cfg_ok = read_until_prompt(chan, prompt, PROMPT_WAIT_S)
     if not (cfg_ok and "(config)#" in cfg_reply):
+        notes.append("not read in engineer mode: configuration mode was not entered")
         return None
     accepted = None
     try:
         in_eng = False
         try:
             chan.send("engineering\n")
-            chal_out, chal_ok = read_until_prompt(chan, re.compile(r"response:[ \t]*$", re.I), PROMPT_WAIT_S,
+            chal_out, chal_ok = read_until_prompt(chan, re.compile(r"response:[ \t]*\Z", re.I), PROMPT_WAIT_S,
                                                   quiet=0.15)
             match = re.search(r"challenge:\s*([^\r\n]+)", chal_out, re.I) if chal_ok else None
             if match:
@@ -430,11 +473,12 @@ def _retry_at_higher_level(chan, prompt, cmd, apv_src, notes):
                 if eng_ok and "(engineer)#" in eng_enter:
                     in_eng = True
                     wire = []
+                    eng_meta = {}
                     chan.send(cmd + "\n")
-                    eng_out, eng_complete = read_until_prompt(chan, prompt, COMMAND_WAIT_S, raw_bytes=wire)
+                    eng_out, eng_complete = read_until_prompt(chan, prompt, COMMAND_WAIT_S, raw_bytes=wire, meta=eng_meta)
                     if not _is_caret_error(eng_out, cmd, prompt):
                         notes.append("executed in engineer mode")
-                        accepted = (eng_out, eng_complete, wire)
+                        accepted = (eng_out, eng_complete, wire, eng_meta)
         finally:
             if in_eng:
                 try:
@@ -445,11 +489,12 @@ def _retry_at_higher_level(chan, prompt, cmd, apv_src, notes):
         if accepted is None:
             # The command may be a config-level show.
             wire = []
+            cfg_meta = {}
             chan.send(cmd + "\n")
-            cfg_out, cfg_complete = read_until_prompt(chan, prompt, COMMAND_WAIT_S, raw_bytes=wire)
+            cfg_out, cfg_complete = read_until_prompt(chan, prompt, COMMAND_WAIT_S, raw_bytes=wire, meta=cfg_meta)
             if not _is_caret_error(cfg_out, cmd, prompt):
                 notes.append("executed in config mode")
-                accepted = (cfg_out, cfg_complete, wire)
+                accepted = (cfg_out, cfg_complete, wire, cfg_meta)
     finally:
         try:
             chan.send("exit\n")
@@ -459,7 +504,16 @@ def _retry_at_higher_level(chan, prompt, cmd, apv_src, notes):
     return accepted
 
 
-def op_probe(req):
+def _extract_serial(text):
+    """Extract the device chassis serial from show version output, or None if unreadable."""
+    match = _SERIAL_RE.search(text or "")
+    if not match:
+        return None
+    value = match.group(1).strip()
+    return value if value else None
+
+
+def _probe_single_ip(req, ip, require_serial=None):
     import paramiko
 
     cmd = str(req.get("command") or "").strip()
@@ -467,37 +521,39 @@ def op_probe(req):
     reached = False
     wire_bytes = []
     notes = []
+    read_meta = {}
+    observed_serial = None
     try:
-        enroll = prepare_device_key(ssh, req["ip"], req.get("device_key"))
-        ssh.connect(hostname=req["ip"], port=22, username=req["user"], password=req["passwd"],
-                timeout=15, look_for_keys=False, allow_agent=False)
+        enroll = prepare_device_key(ssh, ip, req.get("device_key"))
+        ssh.connect(hostname=ip, port=22, username=req["user"], password=req["passwd"],
+                    timeout=15, look_for_keys=False, allow_agent=False)
         reached = True
         if req.get('login_marker'):
             with open(req['login_marker'], 'w') as marker:
                 marker.write('logged in')
         if enroll:
-            enroll_device_key(ssh, req["ip"], req["device_key"])
+            enroll_device_key(ssh, ip, req["device_key"])
         chan = ssh.invoke_shell()
         banner, complete = read_until_prompt(chan, _PROMPT_END, PROMPT_WAIT_S)
         if not complete:
             raise RuntimeError("terminal login prompt was not completely observed")
-        # 登录后的那一行提示符定下主机名；命令输出要等到“主机名[(模式)]#”出现在末尾才算完
+        # The post-login prompt establishes the hostname; wait until "<hostname>[(mode)]#" appears at the end
         match = _PROMPT_END.search(banner)
         host = match.group(1).strip() if match and match.group(1).strip() else ""
-        prompt = re.compile(r"(?:^|[\r\n])" + re.escape(host) + r"(?:\([^)\r\n]*\))?[#>][ \t]*$") \
+        prompt = re.compile(r"(?:^|[\r\n])" + re.escape(host) + r"(?:\([^)\r\n]*\))?[#>][ \t]*\Z") \
             if host else _PROMPT_END
         either = re.compile("|".join((prompt.pattern, _PASSWORD_END.pattern)), re.I)
         chan.send("enable\n")
         echo, complete = read_until_prompt(chan, either, PROMPT_WAIT_S)
         if not complete:
             raise RuntimeError("terminal enable prompt was not completely observed")
-        if _PASSWORD_END.search(echo) or not re.search(r"#[ \t]*$", echo.rstrip("\r\n")):
+        if _PASSWORD_END.search(echo) or not re.search(r"#[ \t]*\Z", echo.rstrip("\r\n")):
             chan.send("\n")
             _, complete = read_until_prompt(chan, prompt, PROMPT_WAIT_S)
             if not complete:
                 raise RuntimeError("terminal enable completion was not observed")
-        # 只关本次登录的分页：在 enable 提示符下直接发，不进配置模式、不发 exit（InfoTest 框架同样在
-        # enable 级发 no page）。被拒不算失败：记一条 note，照常按 --More-- 逐页翻读。
+        # Disable paging for this session only: send directly at the enable prompt without entering config mode or sending exit
+        # (InfoTest also sends no page at enable level). Rejection is not fatal: record a note and page through --More--.
         chan.send("no page\n")
         paging, complete = read_until_prompt(chan, prompt, PROMPT_WAIT_S)
         if not complete:
@@ -505,13 +561,46 @@ def op_probe(req):
         if not _no_page_accepted(paging, prompt):
             notes.append("paging not switched off ('no page' was not accepted); "
                          "output is read page by page")
-        chan.send(cmd + "\n")
-        out, complete = read_until_prompt(chan, prompt, COMMAND_WAIT_S, raw_bytes=wire_bytes)
+        if require_serial is not None:
+            ver_wire = []
+            ver_meta = {}
+            chan.send("show version\n")
+            ver_out, ver_complete = read_until_prompt(chan, prompt, COMMAND_WAIT_S, raw_bytes=ver_wire, meta=ver_meta)
+            observed_serial = _extract_serial(ver_out) if ver_complete and not _is_caret_error(ver_out, "show version", prompt) else None
+            if not observed_serial:
+                err_res = {
+                    "error": "cannot read device serial from show version on backup address; disconnected",
+                    "serial_check": "unreadable",
+                    "expected_serial": require_serial,
+                    "output": ver_out,
+                    "reached_device": True,
+                }
+                err_res.update(_probe_wire_capture(ver_wire))
+                return err_res
+            if observed_serial != require_serial:
+                err_res = {
+                    "error": "different device at this address (expected serial %s, observed %s)" % (require_serial, observed_serial),
+                    "serial_check": "mismatch",
+                    "expected_serial": require_serial,
+                    "observed_serial": observed_serial,
+                    "output": ver_out,
+                    "reached_device": True,
+                }
+                err_res.update(_probe_wire_capture(ver_wire))
+                return err_res
+            if cmd.lower() == "show version":
+                out, complete, wire_bytes, read_meta = ver_out, ver_complete, ver_wire, ver_meta
+            else:
+                chan.send(cmd + "\n")
+                out, complete = read_until_prompt(chan, prompt, COMMAND_WAIT_S, raw_bytes=wire_bytes, meta=read_meta)
+        else:
+            chan.send(cmd + "\n")
+            out, complete = read_until_prompt(chan, prompt, COMMAND_WAIT_S, raw_bytes=wire_bytes, meta=read_meta)
         if req.get("apv_src") and _SHOW_LINE.match(cmd) and _is_caret_error(out, cmd, prompt):
             # The command may belong to a higher CLI level than the login lands in (CLI_LEVEL_ENGINEER).
             retried = _retry_at_higher_level(chan, prompt, cmd, req["apv_src"], notes)
             if retried is not None:
-                out, complete, wire_bytes = retried
+                out, complete, wire_bytes, read_meta = retried
     except Exception as exc:
         result = {"error": "%s: %s" % (type(exc).__name__, exc), "reached_device": reached}
         if isinstance(exc, getattr(paramiko, "AuthenticationException", ())):
@@ -520,20 +609,12 @@ def op_probe(req):
         return result
     finally:
         ssh.close()
-    raw = out.splitlines()
-    lines = [ln for ln in raw if ln.strip() not in (cmd, "")]
-    tail = list(lines)
+    tail = [ln for ln in out.splitlines() if ln.strip() not in (cmd, "")]
     while tail and (not tail[-1].strip() or _is_prompt_line(tail[-1], prompt)):
         tail.pop()
-    core = "\n".join(tail).strip()
-    if core and re.match(r"^\^+$", core):
-        result = {"command": cmd, "syntax_error": True, "reached_device": True,
-                  "output": "%% Invalid input: command %r is invalid on this device" % cmd}
-        result.update(_probe_wire_capture(wire_bytes))
-        if notes:
-            result["note"] = "; ".join(notes)
-        return result
-    result = {"command": cmd, "output": "\n".join(lines), "reached_device": True}
+    result = {"command": cmd, "output": out, "reached_device": True}
+    if any(re.match(r"^\^+\Z", ln.strip()) for ln in tail):
+        result["syntax_error"] = True
     result.update(_probe_wire_capture(wire_bytes))
     if cmd.startswith('curl "file://'):
         digest = _response_digest(cmd, out, prompt, complete)
@@ -543,18 +624,36 @@ def op_probe(req):
             result["response_lines"] = [hashlib.sha256(line.encode("utf-8")).hexdigest()
                                         for line in _response_lines(cmd, out, prompt, complete)]
     if not complete:
-        # 等不到设备提示符：输出可能不全，不能当完整回显用
+        # Device prompt never arrived: output may be incomplete and cannot be treated as a full response
         result["truncated"] = True
-        notes.append("no device prompt within %ds; output may be incomplete" % int(COMMAND_WAIT_S))
+        if read_meta.get("eof"):
+            notes.append("no device prompt; connection closed (EOF) before prompt; output may be incomplete")
+        else:
+            notes.append("no device prompt; no new data for %ds (silence timeout); output may be incomplete" % int(COMMAND_WAIT_S))
+    elif not result.get("syntax_error") and _SHOW_VERSION_RE.match(cmd):
+        parsed_serial = _extract_serial(out)
+        if parsed_serial:
+            observed_serial = parsed_serial
+    if observed_serial:
+        result["observed_serial"] = observed_serial
+    if require_serial is not None:
+        result["serial_verified"] = True
     if notes:
         result["note"] = "; ".join(notes)
     return result
 
 
-def framework_credentials(apv_src):
-    """框架 lib/ssh_server.py 里登测试床主机的那一处字面凭据（与 InfoTest 拓扑生成器同一取法）。
+def op_probe(req):
+    primary_ip = str(req["ip"])
+    expected_serial = req.get("expected_serial")
+    expected_serial_str = str(expected_serial).strip() if expected_serial not in (None, "") else None
+    return _probe_single_ip(req, primary_ip, require_serial=expected_serial_str)
 
-    只认恰好一处 connect(username=<字面>, password=<字面>)：多处时不知道哪对该配哪对，宁可不取。
+
+def framework_credentials(apv_src):
+    """The single literal credential in framework lib/ssh_server.py used for hosts in this test environment (same rule as InfoTest's topology generator).
+
+    Accepts exactly one connect(username=<literal>, password=<literal>): when multiple exist, pairing is ambiguous, so refuse to guess.
     """
     import ast
 
@@ -575,8 +674,63 @@ def framework_credentials(apv_src):
     return found[0]
 
 
+def _load_pins(pins_path):
+    """Read host-key pins JSON; return {} only if absent, failing closed on unreadable or invalid files."""
+    if not pins_path:
+        return {}
+    import errno
+    try:
+        with open(pins_path) as fh:
+            data = json.load(fh)
+    except OSError as exc:
+        if getattr(exc, "errno", None) == errno.ENOENT:
+            return {}
+        raise ValueError("host-key pins file unreadable (%s): %s" % (pins_path, exc))
+    except ValueError as exc:
+        raise ValueError("host-key pins file invalid JSON (%s): %s" % (pins_path, exc))
+    if not isinstance(data, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in data.items()):
+        raise ValueError("host-key pins file must be a JSON object of string fingerprints (%s)" % pins_path)
+    return data
+
+
+def _merge_pins(pins_path, additions):
+    """Persist only newly discovered host-key pins under a lock via a unique temp file."""
+    if not pins_path or not additions:
+        return
+    import fcntl
+    import os
+    import tempfile
+
+    lock_path = pins_path + ".lock"
+    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        current = _load_pins(pins_path)
+        changed = False
+        for ip, fp in additions.items():
+            if ip not in current:
+                current[ip] = fp
+                changed = True
+        if not changed:
+            return
+        parent = os.path.dirname(os.path.abspath(pins_path)) or "."
+        tfd, tmp = tempfile.mkstemp(prefix=".pins.", suffix=".tmp", dir=parent)
+        try:
+            with os.fdopen(tfd, "w") as fh:
+                json.dump(current, fh, sort_keys=True)
+            os.replace(tmp, pins_path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(fd)
+
+
 def op_hosts(req):
-    """逐台登床内主机取接口地址（ip -o addr show）。主机密钥首见即钉，之后不一致就不递口令。"""
+    """Log into each host in this test environment to read interface addresses (ip -o addr show). Pin host keys on first sight; do not send credentials on mismatch."""
     import hashlib
     import socket
 
@@ -585,10 +739,10 @@ def op_hosts(req):
     user, password = framework_credentials(req["apv_src"])
     pins_path = req.get("pins") or ""
     try:
-        with open(pins_path) as fh:
-            pins = json.load(fh)
-    except (IOError, OSError, ValueError):
-        pins = {}
+        pins = _load_pins(pins_path)
+    except ValueError as exc:
+        return {"error": str(exc), "hosts": {}}
+    new_pins = {}
     out = {}
     for name, ip in sorted((req.get("hosts") or {}).items()):
         transport = None
@@ -605,30 +759,49 @@ def op_hosts(req):
             transport.auth_password(user, password)
             chan = transport.open_session(timeout=8)
             chan.settimeout(20)
-            chan.exec_command("ip -o addr show 2>/dev/null || ifconfig -a")
-            data = b""
+            chan.exec_command("ip -o addr show || ifconfig -a")
+            stdout_chunks, stderr_chunks = [], []
+            deadline = time.monotonic() + 20.0
             while True:
-                chunk = chan.recv(65536)
-                if not chunk:
-                    break
-                data += chunk
-            pins.setdefault(ip, fingerprint)
-            out[name] = {"ip": ip, "output": data.decode("utf-8", "replace")}
-        except Exception as exc:  # noqa: BLE001 — 单台失败不连累别台，记下原因
+                progressed = False
+                if chan.recv_ready():
+                    chunk = chan.recv(65536)
+                    if chunk:
+                        stdout_chunks.append(chunk)
+                        progressed = True
+                if chan.recv_stderr_ready():
+                    chunk = chan.recv_stderr(65536)
+                    if chunk:
+                        stderr_chunks.append(chunk)
+                        progressed = True
+                if not progressed:
+                    if (chan.exit_status_ready() and getattr(chan, "eof_received", True)
+                            and not chan.recv_ready() and not chan.recv_stderr_ready()):
+                        break
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("host probe timed out")
+                    time.sleep(0.01)
+            exit_code = chan.recv_exit_status()
+            stdout_text = b"".join(stdout_chunks).decode("utf-8", "replace")
+            stderr_text = b"".join(stderr_chunks).decode("utf-8", "replace")
+            if ip not in pins:
+                pins[ip] = fingerprint
+                new_pins[ip] = fingerprint
+            out[name] = {"ip": ip, "output": stdout_text, "stdout": stdout_text,
+                         "stderr": stderr_text, "exit_code": exit_code}
+        except Exception as exc:  # noqa: BLE001 — isolate per-host failures and record the reason
             out[name] = {"ip": ip, "error": "%s: %s" % (type(exc).__name__, exc)}
         finally:
             if transport is not None:
                 transport.close()
-    if pins_path:
-        tmp = pins_path + ".tmp"
-        with open(tmp, "w") as fh:
-            json.dump(pins, fh, sort_keys=True)
-        import os
-        os.replace(tmp, pins_path)
+    try:
+        _merge_pins(pins_path, new_pins)
+    except ValueError as exc:
+        return {"error": str(exc), "hosts": out}
     return {"hosts": out}
 
 
-def stage_bytes(sftp, target, url, expected, download):
+def stage_bytes(sftp, target, url, expected, download, on_progress=None):
     """Verify a pinned image on the file server, including the already-present path."""
     import errno
     import hashlib
@@ -642,6 +815,8 @@ def stage_bytes(sftp, target, url, expected, download):
             for chunk in iter(lambda: source.read(1 << 20), b""):
                 total += len(chunk)
                 sha.update(chunk)
+                if on_progress is not None:
+                    on_progress("measure", total)
         return total, sha.hexdigest()
 
     try:
@@ -672,6 +847,8 @@ def stage_bytes(sftp, target, url, expected, download):
                 out.write(chunk)
                 digest.update(chunk)
                 written += len(chunk)
+                if on_progress is not None:
+                    on_progress("fetch", written)
         if not written:
             return {"error": "the build repository returned an empty image"}
         actual = digest.hexdigest()
@@ -683,13 +860,14 @@ def stage_bytes(sftp, target, url, expected, download):
         return {"status": "fetched", "path": target, "bytes": written, "sha256": actual, "source": url}
     finally:
         if pending:
-            sftp.remove(partial)
+            try:
+                sftp.remove(partial)
+            except OSError:
+                pass
 
 
 def op_stage_image(req):
-    """build_install 的镜像落位：InfoTest 的升级用例只在床内文件服务器（stage_dir）上没有镜像时才从它的镜像库下载，
-    镜像库不一定有被测构建；这里像 InfoTest 的调度一样先把构建库里的镜像放到那里。文件已在且非空就不动（同升级用例的
-    判断）；否则在跳板机上从构建库流式下载，经框架自己的主机登录写到同目录的临时名，写完再换名，半截文件从不占正名。"""
+    """Stage a build_install image: leave it alone if already present and nonempty (matching the registered digest); otherwise stream to an exclusive temp file, verify, and rename without overwriting."""
     import hashlib
     import os
     import socket
@@ -698,15 +876,27 @@ def op_stage_image(req):
     import paramiko
 
     image, folder, url = req["image"], req["dir"].rstrip("/"), req["source"].rstrip("/") + "/" + req["image"]
-    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,200}$", image) or ".." in image:
+    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,200}\Z", image) or ".." in image:
         return {"error": "image is not a plain file name"}
     user, password = framework_credentials(req["apv_src"])
     pins_path = req.get("pins") or ""
+    progress_path = req.get("progress_file") or ""
     try:
-        with open(pins_path) as fh:
-            pins = json.load(fh)
-    except (IOError, OSError, ValueError):
-        pins = {}
+        pins = _load_pins(pins_path)
+    except ValueError as exc:
+        return {"error": str(exc)}
+
+    def report_progress(phase, nbytes):
+        if not progress_path:
+            return
+        try:
+            tmp = progress_path + ".tmp"
+            with open(tmp, "w") as fh:
+                json.dump({"phase": phase, "bytes": nbytes, "ts": time.time()}, fh)
+            os.replace(tmp, progress_path)
+        except OSError:
+            pass
+
     ip = req["ip"]
     sock = socket.create_connection((ip, 22), timeout=10)
     transport = paramiko.Transport(sock)
@@ -718,14 +908,17 @@ def op_stage_image(req):
             return {"error": "host_key_mismatch", "host": req.get("host")}
         transport.auth_password(user, password)
         sftp = paramiko.SFTPClient.from_transport(transport)
-        result = stage_bytes(sftp, folder + "/" + image, url, req.get("expected_sha256"), urllib.request.urlopen)
+        result = stage_bytes(
+            sftp, folder + "/" + image, url, req.get("expected_sha256"),
+            urllib.request.urlopen, on_progress=report_progress if progress_path else None,
+        )
         if "error" in result:
             return result
-        pins.setdefault(ip, fingerprint)
-        if pins_path:
-            with open(pins_path + ".tmp", "w") as fh:
-                json.dump(pins, fh, sort_keys=True)
-            os.replace(pins_path + ".tmp", pins_path)
+        if ip not in pins:
+            try:
+                _merge_pins(pins_path, {ip: fingerprint})
+            except ValueError as exc:
+                return {"error": str(exc)}
         return result
     finally:
         transport.close()
@@ -743,14 +936,10 @@ def op_host_probe(req):
     host = str(req.get("host") or ip)
     user, password = framework_credentials(req["apv_src"])
     pins_path = req.get("pins") or ""
-    try:
-        with open(pins_path) as fh:
-            pins = json.load(fh)
-    except (IOError, OSError, ValueError):
-        pins = {}
     transport = None
     reached = False
     try:
+        pins = _load_pins(pins_path)
         sock = socket.create_connection((ip, 22), timeout=10)
         transport = paramiko.Transport(sock)
         transport.start_client(timeout=10)
@@ -761,19 +950,15 @@ def op_host_probe(req):
             return {"error": "host_key_mismatch", "host": host, "reached_device": False}
         transport.auth_password(user, password)
         reached = True
-        pins.setdefault(ip, fingerprint)
-        if pins_path:
-            tmp = pins_path + ".tmp"
-            with open(tmp, "w") as fh:
-                json.dump(pins, fh, sort_keys=True)
-            os.replace(tmp, pins_path)
+        if ip not in pins:
+            _merge_pins(pins_path, {ip: fingerprint})
         chan = transport.open_session(timeout=10)
-        chan.settimeout(25)
+        chan.settimeout(HOST_PROBE_SILENCE_S)
         chan.exec_command(cmd)
         chunks = []
         err_chunks = []
         truncated = False
-        deadline = time.monotonic() + 25.0
+        deadline = time.monotonic() + HOST_PROBE_SILENCE_S
         while time.monotonic() < deadline:
             got = False
             if chan.recv_ready():
@@ -786,18 +971,32 @@ def op_host_probe(req):
                 if edata:
                     got = True
                     err_chunks.append(edata)
-            if chan.exit_status_ready() and not chan.recv_ready() and not chan.recv_stderr_ready():
+            if got:
+                deadline = time.monotonic() + HOST_PROBE_SILENCE_S
+            if (chan.exit_status_ready() and getattr(chan, "eof_received", True)
+                    and not chan.recv_ready() and not chan.recv_stderr_ready()):
                 break
             if not got:
                 time.sleep(0.05)
         else:
             truncated = True
+        recv_exit = getattr(chan, "recv_exit_status", None)
+        exit_code = recv_exit() if (not truncated and chan.exit_status_ready() and callable(recv_exit)) else None
         out_text = b"".join(chunks).decode("utf-8", "replace")
         err_text = b"".join(err_chunks).decode("utf-8", "replace")
         combined = out_text if not err_text else (out_text + ("\n" if out_text and not out_text.endswith("\n") else "") + err_text)
-        res = {"command": cmd, "host": host, "output": combined, "reached_device": True}
+        res = {
+            "command": cmd,
+            "host": host,
+            "output": combined,
+            "stdout": out_text,
+            "stderr": err_text,
+            "exit_code": exit_code,
+            "reached_device": True,
+        }
         if truncated:
             res["truncated"] = True
+            res["note"] = "no output from host for %ds (silence timeout); output may be incomplete" % int(HOST_PROBE_SILENCE_S)
         return res
     except Exception as exc:
         return {"error": "%s: %s" % (type(exc).__name__, exc), "host": host, "reached_device": reached}
@@ -825,7 +1024,7 @@ def main():
             result = {"error": "unknown op"}
         else:
             result = handler(req)
-    except Exception as exc:  # noqa: BLE001 — 代理边界：只回异常类型与消息
+    except Exception as exc:  # noqa: BLE001 — agent boundary: return exception type and message only
         result = {"error": "%s: %s" % (type(exc).__name__, exc)}
     sys.stdout.write(json.dumps(result) + "\n")
     if expected and (result.get("status") not in ("present", "fetched") or result.get("sha256") != expected):

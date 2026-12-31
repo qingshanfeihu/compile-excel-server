@@ -296,9 +296,7 @@ def _device_file(service, result, cfg, probe):
             not re.fullmatch(r"[a-f0-9]{64}",str(evidence.get("sha256","")))):
         return result
     file = {k:evidence[k] for k in ("bytes","sha256")}
-    if not all(file[k] == target[k] for k in file):
-        return result
-    return dict(result, available=True, file=file, ok=True)
+    return dict(result, available=True, file=file, ok=all(file[k] == target[k] for k in file))
 
 
 def valid_upstream_target(service: dict[str, Any], target: dict[str, Any] | None) -> bool:
@@ -322,12 +320,13 @@ def read_service(service: dict[str, Any], authorize=None, *, cfg=None, device_pr
     binding = [service["host"], service["ip"], service["port"], service["proto"],
                service.get("auth_ref"), service.get("file", {}).get("path")]
     encoded = json.dumps(binding,ensure_ascii=False,separators=(",", ":")).encode("utf-8")
-    result = {"name": service["name"], "available": None, "ok": None,
+    result = {"name": service.get("name"), "available": None, "ok": None,
               "binding_sha256": hashlib.sha256(encoded).hexdigest()}
     if service.get("provisioned_in_task") is True:
         result["provisioned_in_task"] = True
         upstream_name = service.get("upstream")
-        if not isinstance(upstream_name, str) or not upstream_name or upstream_name == service.get("name"):
+        if (not service.get("name") or not isinstance(upstream_name, str)
+                or not upstream_name or upstream_name == service.get("name")):
             return result
         if upstream_reader is not None:
             upstream_reading = upstream_reader(upstream_name)

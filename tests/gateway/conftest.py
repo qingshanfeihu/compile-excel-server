@@ -42,10 +42,79 @@ GRAMMAR = {
 CRED_LITERAL = "Zq9SecretLiteral"
 
 FAKE_TEST_XLSX = '''
-import json, os, time
+import json, os, re, time
 from pathlib import Path
 
 from openpyxl import load_workbook
+
+
+def _split_parameter_parts(text):
+    parts, cur, quote, esc = [], [], None, False
+    for ch in text:
+        if esc:
+            cur.append(ch); esc = False
+        elif ch == "\\\\":
+            cur.append(ch); esc = True
+        elif quote is not None:
+            cur.append(ch)
+            if ch == quote:
+                quote = None
+        elif ch in ('"', "'"):
+            cur.append(ch); quote = ch
+        elif ch == ",":
+            part = "".join(cur).strip()
+            if part:
+                parts.append(part)
+            cur = []
+        else:
+            cur.append(ch)
+    if quote is not None:
+        raise ValueError("unclosed quote")
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _unquote_parameter(value):
+    s = value.strip()
+    if len(s) >= 2 and s[0] in ('"', "'") and s[-1] == s[0]:
+        return s[1:-1].strip()
+    return s
+
+
+def _parse_params(data, coerce_int):
+    args, kwargs = [], {}
+    for part in _split_parameter_parts(data):
+        quote, esc, hit = None, False, None
+        for i, ch in enumerate(part):
+            if esc:
+                esc = False
+            elif ch == "\\\\":
+                esc = True
+            elif quote is not None:
+                if ch == quote:
+                    quote = None
+            elif ch in ('"', "'"):
+                quote = ch
+            elif ch == "=":
+                hit = i
+                break
+        key = part[:hit].strip() if hit is not None else ""
+        if hit is not None and re.match(r"^[A-Za-z_]\\w*\\Z", key):
+            val = _unquote_parameter(part[hit + 1:])
+            kwargs[key] = int(val) if (coerce_int and val.isdigit()) else val
+        else:
+            args.append(_unquote_parameter(part))
+    return args, kwargs
+
+
+def get_parameter(data):
+    return _parse_params(data, True)
+
+
+def _raw_call_arguments(data, method=""):
+    return ([data], {}) if method in ("execute", "cmds_config") else _parse_params(data, False)
 
 
 def test_case(request):

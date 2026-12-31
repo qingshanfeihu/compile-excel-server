@@ -1,11 +1,11 @@
-"""网关状态：单床租约（fencing token）、任务记录、初始化确认码；床锁用 flock。
+"""Gateway state: single test-environment lease (fencing token), task records, and init challenges; flock for the test environment lock.
 
-床锁 `<state>/bed.lock`：
-- 上机时锁的文件描述符继承给 runner 进程组（pass_fds），pytest 活着锁就在，进程死了内核自动释放；
-- 探测、初始化在网关进程里非阻塞取同一把锁，取不到就是 busy；
-- 不写 pid、不删锁文件——InfoTest run.lock 的几种竞态都来自“写 pid + 删文件”。
+Test environment lock `<state>/bed.lock`:
+- During test execution, the lock fd is inherited by the executor process group (pass_fds), held while pytest lives, and released by the kernel on exit;
+- Probes and init take the same lock non-blockingly inside the gateway process and report busy if held;
+- No pid file and no unlink: InfoTest run.lock races came from writing a pid and deleting the lock file.
 
-租约是逻辑上的“谁在用这张床”：带 TTL，要续期；会改床状态的操作必须带当前的 lease_id 与 token。
+The lease tracks logical ownership of this test environment with a TTL and renewal; state-changing calls must pass the current lease_id and token.
 """
 
 from __future__ import annotations
@@ -108,7 +108,7 @@ _CLOCK_EPOCH = _clock_epoch()
 
 
 class LeaseError(RuntimeError):
-    """租约不成立：没有、过期、被别人持有、token 过时。消息给模型看，用英文。"""
+    """Lease is invalid: missing, expired, held by someone else, or stale token. Message is in English for models."""
 
 
 class JournalError(RuntimeError):
@@ -355,12 +355,12 @@ class StateStore:
             since = conn.execute("SELECT value FROM request_meta WHERE name='journal_since'").fetchone()[0]
             return (dict(row) if row else None), now, max(since, floor[0] if floor else since)
 
-    # ── 床锁 ─────────────────────────────────────────────
-    def try_bed_lock(self) -> int | None:
-        """非阻塞取床锁；成功返回持锁的 fd（调用方负责关闭或交给子进程继承）。"""
+    # ── Test environment lock ────────────────────────────
+    def try_bed_lock(self, *, shared: bool = False) -> int | None:
+        """Acquire the test environment lock without blocking; return the held fd (caller closes it or passes it to a child)."""
         fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
         except BlockingIOError:
             os.close(fd)
             return None
@@ -374,15 +374,15 @@ class StateStore:
         return False
 
     @contextmanager
-    def bed_lock(self) -> Iterator[bool]:
-        fd = self.try_bed_lock()
+    def bed_lock(self, *, shared: bool = False) -> Iterator[bool]:
+        fd = self.try_bed_lock(shared=shared)
         try:
             yield fd is not None
         finally:
             if fd is not None:
                 os.close(fd)
 
-    # ── 租约 ─────────────────────────────────────────────
+    # ── Lease ────────────────────────────────────────────
     def _next_token(self, conn: sqlite3.Connection) -> int:
         conn.execute("INSERT OR IGNORE INTO counters(name, value) VALUES ('fencing', 0)")
         conn.execute("UPDATE counters SET value = value + 1 WHERE name='fencing'")
@@ -473,7 +473,7 @@ class StateStore:
         with self._conn() as conn:
             conn.execute("UPDATE lease SET monotonic_deadline=0 WHERE bed=?", (BED,))
 
-    # ── 任务 ─────────────────────────────────────────────
+    # ── Tasks ────────────────────────────────────────────
     def record_task(self, **fields: Any) -> None:
         fields = dict(fields)
         request_id = fields.get("request_id")
@@ -495,11 +495,6 @@ class StateStore:
         # Launch occurs only after both commits. A crash in between has not launched.
         if request_id:
             self.update_request(request_id, state='starting', task_id=fields['task_id'], task_snapshot=snapshot)
-
-    def has_task_digest(self, module: str, digest: str) -> bool:
-        with self._conn() as conn:
-            return conn.execute("SELECT 1 FROM tasks WHERE module=? AND xlsx_sha256=? LIMIT 1",
-                                (module, digest)).fetchone() is not None
 
     def managed_execution(self, task_id: str):
         """Resolve only through the immutable task. Neither a result nor a directory supplies its own binding."""
@@ -545,14 +540,18 @@ class StateStore:
         # An interrupted lease may still leave evidence of a step that was already sent.
         with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            stored = conn.execute(
-                "INSERT INTO managed_steps(task_id,physical_row,phase,digest) "
-                "SELECT task_id,?,?,? FROM managed_execution WHERE task_id=? AND started=1 AND receipt IS NULL",
-                (row, phase, digest, task_id))
+            try:
+                stored = conn.execute(
+                    "INSERT INTO managed_steps(task_id,physical_row,phase,digest) "
+                    "SELECT task_id,?,?,? FROM managed_execution WHERE task_id=? AND started=1 AND receipt IS NULL",
+                    (row, phase, digest, task_id))
+            except sqlite3.IntegrityError:
+                conn.rollback()
+                return False
             conn.commit()
             return stored.rowcount == 1
 
-    def finish_managed(self, task_id, digest):
+    def finish_managed(self, task_id, digest, skipped_items=None):
         with self._conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
             if not self._live_execution(conn, task_id):
@@ -561,8 +560,15 @@ class StateStore:
                                (task_id,)).fetchone()
             if not job:
                 return False
+            req_map = json.loads(job[0])
+            if isinstance(skipped_items, (str, bytes)):
+                return False
+            skip_set = set(skipped_items) if skipped_items else set()
+            if skip_set and (not all(isinstance(k, str) and k in req_map for k in skip_set)):
+                return False
+            active_groups = {k: v for k, v in req_map.items() if k not in skip_set}
             expected = [(row['row'], phase) for row in sorted(
-                (s for group in json.loads(job[0]).values() for s in group), key=lambda s:s['row'])
+                (s for group in active_groups.values() for s in group), key=lambda s:s['row'])
                 for phase in ('started', 'sent', 'restored')]
             actual = conn.execute("SELECT physical_row,phase FROM managed_steps WHERE task_id=? ORDER BY rowid",
                                   (task_id,)).fetchall()
@@ -611,14 +617,19 @@ class StateStore:
             conn.commit()
 
     def next_delivery(self, module: str, autoid: str, after_epoch: float) -> float | None:
-        """同一落位目录（module + autoid）在 after_epoch 之后的下一次投递时刻；没有就是 None。"""
+        """Next delivery timestamp after after_epoch for the same staging directory (module + autoid); None if none."""
         with self._conn() as conn:
             row = conn.execute(
                 "SELECT MIN(deliver_epoch) FROM tasks WHERE module=? AND autoid=? AND deliver_epoch>?",
                 (module, autoid, after_epoch)).fetchone()
         return float(row[0]) if row and row[0] is not None else None
 
-    # ── 初始化确认码 ─────────────────────────────────────
+    def has_task_digest(self, module: str, digest: str) -> bool:
+        with self._conn() as conn:
+            return conn.execute("SELECT 1 FROM tasks WHERE module=? AND xlsx_sha256=? LIMIT 1",
+                                (module, digest)).fetchone() is not None
+
+    # ── Init challenges ──────────────────────────────────
     def new_challenge(self, holder: str, lease_id: str, plan: dict[str, Any],
                       ttl_s: int = 300) -> str:
         code = secrets.token_hex(4)

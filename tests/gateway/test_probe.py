@@ -160,7 +160,7 @@ def test_output_with_hash_lines_arriving_in_chunks_is_read_to_the_prompt(monkeyp
         "show running-config\r\n", "# generated config\r\nslb real http r1 192.0.2.1 80\r\n",
         "#\r\nslb real http r2 192.0.2.2 80\r\n", "APV#"])
     assert out["output"].splitlines() == [
-        "# generated config", "slb real http r1 192.0.2.1 80", "#",
+        "show running-config", "# generated config", "slb real http r1 192.0.2.1 80", "#",
         "slb real http r2 192.0.2.2 80", "APV#"]
     assert "truncated" not in out
 

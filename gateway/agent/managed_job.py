@@ -96,4 +96,7 @@ class ManagedTask:
         return self.state.record_managed_step(self.task_id, row, phase, pin)
 
     def commit_receipt(self, pin):
+        skipped = sorted(getattr(self.store, '_skipped', ()) or ())
+        if skipped:
+            return self.state.finish_managed(self.task_id, pin, skipped_items=skipped)
         return self.state.finish_managed(self.task_id, pin)

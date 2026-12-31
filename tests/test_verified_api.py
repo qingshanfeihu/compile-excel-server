@@ -69,7 +69,7 @@ class ApiResults(unittest.TestCase):
             return REPLY
         session = SimpleNamespace(authorize_batch=lambda binding: binding == BINDING, post_once=post_once)
         codec = SimpleNamespace(encode=lambda text: {'line': text}, observe=lambda response, **_: response)
-        actual = batch_cli(RestBatch(session, codec), COMMAND, binding=BINDING, record=lambda _: True)
-        self.assertEqual(requests, [('/rest/apv/batch_cli', {'body':{'line':COMMAND}, 'correlation':'one'})])
+        actual = batch_cli(RestBatch(session, codec, path='/rest/synth/batch_cli'), COMMAND, binding=BINDING, record=lambda _: True)
+        self.assertEqual(requests, [('/rest/synth/batch_cli', {'body':{'line':COMMAND}, 'correlation':'one'})])
         self.assertEqual(actual['channel'], 'api')
         self.assertTrue(actual['outcome']['business_ok'])

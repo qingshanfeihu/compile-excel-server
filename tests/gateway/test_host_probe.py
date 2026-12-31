@@ -649,7 +649,7 @@ def test_a_bed_host_key_is_pinned_at_the_first_login_and_a_changed_key_gets_no_l
     apv, pins = _framework_with_a_host_login(tmp_path), tmp_path / "pins.json"
     first = _fake_paramiko(monkeypatch, key=b"key-1")
     reply = jumphost_agent.op_host_probe(_host_request(apv, pins))
-    assert reply == {"command": "uname -sr", "host": "clientc", "output": "Linux 5.15\n", "reached_device": True}
+    assert reply == {"command": "uname -sr", "host": "clientc", "output": "Linux 5.15\n", "stdout": "Linux 5.15\n", "stderr": "", "exit_code": None, "reached_device": True}
     assert first.logins == [("bedhost", "synthetic-secret")] and first.channel.ran == ["uname -sr"]
     assert json.loads(pins.read_text()) == {"192.0.2.31": "ssh-ed25519:" + sha256(b"key-1").hexdigest()}
     assert first.closed == 1

@@ -89,7 +89,7 @@ def test_a_command_of_the_engineer_level_is_read_in_engineer_mode_and_the_sessio
         "show diag": Seq(CARET, DIAG), **ENTER_CONFIG, **ENTER_ENGINEER,
         "exit": Seq(["exit\r\n", "APV(config)#"], ["exit\r\n", "APV#"])})
     assert "syntax_error" not in reply and reply["reached_device"] is True
-    assert reply["output"] == "state: ok\nAPV(engineer)#" and reply["note"] == "executed in engineer mode"
+    assert reply["output"] == "show diag\r\nstate: ok\r\nAPV(engineer)#" and reply["note"] == "executed in engineer mode"
     # The challenge is answered with the framework helper's signature, in the begin/end frame.
     assert "--begin--\nsigned-AB12CD\n--end--" in "".join(session.sent)
     assert session.lines()[:3] == ["enable", "no page", "show diag"]
@@ -102,7 +102,7 @@ def test_a_command_of_the_config_level_is_read_in_config_mode_when_engineer_mode
         "engineering": ["engineering\r\n", "denied\r\nAPV(config)#"],
         "exit": ["exit\r\n", "APV#"]})
     # The device never asked for a response, so the repeat runs at the config level the session is in.
-    assert reply["output"] == "state: config\nAPV(config)#" and reply["note"] == "executed in config mode"
+    assert reply["output"] == "show diag\r\nstate: config\r\nAPV(config)#" and reply["note"] == "executed in config mode"
     assert session.lines().count("show diag") == 2 and session.lines()[-1] == "exit"
     assert "--begin--" not in "".join(session.sent)
 
